@@ -71,6 +71,7 @@ def read_vh(f):
         return None
 
     vh = {'magic': magic}
+    vh['rootpt'], vh['swappt'] = struct.unpack('>hh', data[4:8])
     vh['bootfile'] = data[8:24].split(b'\x00')[0].decode('ascii', errors='replace')
 
     # Device parameters at offset 24, size 48
@@ -94,7 +95,50 @@ def read_vh(f):
         nblks, firstlbn, ptype = struct.unpack('>iii', data[off:off+12])
         vh['pt'].append({'nblks': nblks, 'firstlbn': firstlbn, 'type': ptype})
 
+    # Checksum: the 32-bit 2's complement sum of the whole 512-byte header.
+    csum_off = pt_offset + NPARTAB * 12
+    vh['csum'] = struct.unpack('>i', data[csum_off:csum_off + 4])[0]
+    vh['csum_ok'] = vh_checksum_ok(data)
+
     return vh
+
+
+def vh_checksum_ok(data):
+    """True if the 512-byte volume header sums to zero (2's complement)."""
+    if len(data) < VH_SIZE:
+        return False
+    total = 0
+    for i in range(0, VH_SIZE, 4):
+        total = (total + struct.unpack('>I', data[i:i+4])[0]) & 0xFFFFFFFF
+    return total == 0
+
+
+def read_volume_directory(f):
+    """Read back every named volume-directory entry of a disk image.
+
+    Returns a list of ``{'name', 'lbn', 'nbytes', 'data'}`` for each entry with
+    a name, with ``data`` the file's bytes read from its lbn -- the read-back
+    half of the builder's ``vd_entries=``.  None when the image has no valid
+    volume header.
+    """
+    vh = read_vh(f)
+    if vh is None:
+        return None
+    out = []
+    for e in vh['vd']:
+        if not e['name']:
+            continue
+        data = b''
+        if e['nbytes'] > 0 and e['lbn'] >= 0:
+            f.seek(e['lbn'] * SECTOR_SIZE)
+            data = f.read(e['nbytes'])
+            if len(data) < e['nbytes']:
+                raise ValueError(
+                    "volume directory entry %r: %d bytes at lbn %d runs past "
+                    "the end of the image" % (e['name'], e['nbytes'], e['lbn']))
+        out.append({'name': e['name'], 'lbn': e['lbn'],
+                    'nbytes': e['nbytes'], 'data': data})
+    return out
 
 
 def _has_efs_magic(f, part_offset):
