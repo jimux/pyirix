@@ -32,6 +32,10 @@ from .prom_compress import (
 def jksw_lzw_segments(data: bytes) -> List[bytes]:
     """Decode the LZW blocks stored in an IO4 ``JKSW`` flash image.
 
+    Kept as the block-order decoder (the ``_LZW`` headers in file order, each
+    verified against its own declared length/checksum). The segment map that
+    names and addresses them is ``pyirix.prom.io4.io4_segments``.
+
     The blocks are self-describing (``prom_lzw_hdr_t`` + compress(1) stream) and
     packed back-to-back; each runs to the next block's magic or EOF (measured on
     the three ``io4prom*`` images, whose declared lengths and checksums all
@@ -826,8 +830,9 @@ def get_prom_metadata(filename: str, use_cache: bool = True) -> Optional[PromMet
     # Compute SHA256
     sha256 = hashlib.sha256(data).hexdigest()
 
-    # Detect platform and endianness
-    platform = detect_platform(filename)
+    # Detect platform (the image's own bytes name an Everest IO4 board PROM,
+    # whatever the file is called) and endianness
+    platform = detect_platform(filename, data)
     endian = detect_endianness(data)
 
     # SN0/SN1 containers wrap the MIPS image at code_offset. Record the mapping
