@@ -410,17 +410,52 @@ PLATFORMS = {
         has_ioc=2,
         description="Project Virtuix IP55 paravirtual platform (not an SGI hardware ID)"
     ),
+    # The Everest family's IO4 board firmware (Onyx IP19, POWER Onyx IP21,
+    # POWER Challenge/Challenge XL IP25; IP23 in the 1.0 loader's table).  One
+    # IO4 flash image carries the segment loader plus the monitor built for each
+    # of those boards, so `everest` is the FAMILY a single image belongs to and
+    # not any one board's name -- see pyirix/prom/io4.py.  Keyed on the image's
+    # bytes (JKSW/JFK4 container), never the filename.
+    "everest": PlatformInfo(
+        name="Everest IO4 family (IP19 Onyx, IP21 POWER Onyx, IP25 POWER Challenge)",
+        ip_number="IO4",
+        # The six library images (all JKSW/JFK4, 0.4-1.0 MB); the CPU PROMs
+        # live inside the JKSW container as named segments.
+        typical_sizes=(697410, 1029914, 1035936, 386488, 369752),
+        cpu_arch="mips3",          # IO4 loader/monitors (segldr: -mips3)
+        endian="big",
+        interleave=1,
+        has_mc=False,              # the IO4 board carries its own I/O chips
+        has_hpc=0,
+        has_ioc=0,
+        description="Everest IO4 board PROMs (IP19/IP21/IP25 family; JKSW/JFK4)"
+    ),
 }
 
 
-def detect_platform(filename: str) -> Optional[str]:
+def detect_platform(filename: str, data: Optional[bytes] = None) -> Optional[str]:
     """
-    Detect platform from filename.
+    Detect platform from the image's bytes, then from its filename.
+
+    The bytes win when they name the platform themselves: an Everest IO4 board
+    PROM (``JKSW`` with a valid ``seginfo_t`` table, or a ``JFK4`` monitor whose
+    header checksum validates) is ``"everest"`` whatever the file is called --
+    the library files are called ``io4prom*.bin`` (or carry the IP19 CPU-PROM
+    string) while one image holds the monitors for IP19, IP21 and IP25 together
+    (pyirix/prom/io4.py).  With no ``data``, or for every other image, the
+    filename rules below apply unchanged.
 
     Examples:
         "Indy_ip24prom.070-9101-007.bin" -> "ip24"
         "4D20_ip6prom.BE.bin" -> "ip6"
+        any IO4 JKSW/JFK4 image (data=...)  -> "everest"
     """
+    if data is not None:
+        from .io4 import io4_platform
+        platform = io4_platform(data)
+        if platform is not None:
+            return platform
+
     filename_lower = filename.lower()
 
     # Project-defined paravirtual platforms (not SGI hardware IDs) -- explicit, documented
