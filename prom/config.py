@@ -270,6 +270,34 @@ PLATFORMS = {
         has_ioc=2,
         description="Indigo2 with R8000 (MIPS64)"
     ),
+    "ip19": PlatformInfo(
+        name="Onyx (R4400, Everest IP19)",
+        ip_number="IP19",
+        # The built PROM's ELF LOAD segment (the CPU PROM itself): "j entry" at
+        # 0x000, vectors, then entry at 0x3c0; 96720 B (0x179d0).
+        typical_sizes=(96720,),
+        cpu_arch="mips3",  # R4400 (MIPS III)
+        endian="big",
+        interleave=1,
+        has_mc=True,
+        has_hpc=0,      # Everest uses EPC/IO4, not HPC1/HPC3
+        has_ioc=0,      # no IOC2
+        description="Onyx R4400 / Everest IP19 (Everest)"
+    ),
+    "ip21": PlatformInfo(
+        name="POWER Onyx (R8000, Everest IP21)",
+        ip_number="IP21",
+        # The built PROM's ELF LOAD segment: linked at 0x800000041fc00000
+        # (K1), the loader reads it at 0xbfc00000; 167665 B (0x28ef1).
+        typical_sizes=(167665,),
+        cpu_arch="mips64",  # R8000 (TFP, MIPS IV 64-bit)
+        endian="big",
+        interleave=1,
+        has_mc=True,
+        has_hpc=0,      # Everest uses EPC/IO4, not HPC1/HPC3
+        has_ioc=0,      # no IOC2
+        description="POWER Onyx R8000 (Everest IP21)"
+    ),
     "ip25": PlatformInfo(
         name="POWER Challenge XL / Onyx (R10000, Everest IP25)",
         ip_number="IP25",
@@ -444,6 +472,11 @@ def detect_platform(filename: str) -> Optional[str]:
         return 'ip35'
     elif 'onyx2' in filename_lower or 'origin200' in filename_lower:
         return 'ip27'
+    # 'POWER Onyx' is the R8000 Everest IP21 (the ipNN token above already
+    # matches 'ip21'); 'onyx2'/'onyx3000' are caught above.
+    elif 'poweronyx' in filename_lower or 'power_onyx' in filename_lower \
+            or 'power onyx' in filename_lower:
+        return 'ip21'
     # Everest IP25 (POWER Challenge XL, Onyx R10000): the ipNN token above
     # already matches 'ip25'; these are the system names without it. 'onyx2'
     # and 'onyx3000' are caught above, so a bare 'onyx' is the R10000 Onyx.
