@@ -3,6 +3,9 @@ from pyirix.efs.reader import (
     EFS_ROOT_INODE,
     find_efs_partition,
     read_superblock,
+    read_vh,
+    vh_checksum_ok,
+    read_volume_directory,
     read_inode,
     read_dir_entries,
     read_file_data,
@@ -14,6 +17,7 @@ from pyirix.efs.reader import (
 from pyirix.efs.builder import (
     EFSImageBuilder,
     build_volume_header,
+    layout_vd_entries,
     mkfs_efs,
 )
 

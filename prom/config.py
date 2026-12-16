@@ -270,6 +270,21 @@ PLATFORMS = {
         has_ioc=2,
         description="Indigo2 with R8000 (MIPS64)"
     ),
+    "ip25": PlatformInfo(
+        name="POWER Challenge XL / Onyx (R10000, Everest IP25)",
+        ip_number="IP25",
+        # V6/ip25prom-1MB-4-2-1_9.hex decodes to 0x1f200 B (127488 B), the ELF
+        # LOAD segment of the same build; a 32-bit word swap yields the
+        # big-endian PROM image (j entry at 0x0, mfc0 k0,sr at 0x440).
+        typical_sizes=(127488,),
+        cpu_arch="mips64",  # R10000 (MIPS IV)
+        endian="big",
+        interleave=1,
+        has_mc=True,
+        has_hpc=0,      # Everest uses EPC/IO4, not HPC1/HPC3
+        has_ioc=0,      # no IOC2
+        description="POWER Challenge XL / Onyx R10000 (Everest IP25)"
+    ),
     "ip27": PlatformInfo(
         name="Origin 200/2000 (Onyx2)",
         ip_number="IP27",
@@ -464,6 +479,13 @@ def detect_platform(filename: str, data: Optional[bytes] = None) -> Optional[str
         return 'ip35'
     elif 'onyx2' in filename_lower or 'origin200' in filename_lower:
         return 'ip27'
+    # Everest IP25 (POWER Challenge XL, Onyx R10000): the ipNN token above
+    # already matches 'ip25'; these are the system names without it. 'onyx2'
+    # and 'onyx3000' are caught above, so a bare 'onyx' is the R10000 Onyx.
+    elif 'powerchallenge' in filename_lower \
+            or 'power_challenge' in filename_lower \
+            or 'everest' in filename_lower or 'onyx' in filename_lower:
+        return 'ip25'
 
     return None
 
