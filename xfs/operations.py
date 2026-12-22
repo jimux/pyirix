@@ -32,6 +32,7 @@ from pyirix.xfs.directory import (
     add_entry_dir2_block, remove_entry_dir2_block,
     sf_to_v1_leaf, sf_to_dir2_block,
 )
+from pyirix.hostpath import new_file_path
 from pyirix.xfs.ondisk import has_dirv2
 from pyirix.xfs.alloc import alloc_blocks_for_file
 from pyirix.xfs.ialloc import alloc_inode, free_inode
@@ -312,10 +313,8 @@ def extract_recursive(f, part_offset, sb, ino, path, dest, stats=None):
     mode = inode['di_mode']
     ft = mode & S_IFMT
 
-    host_path = os.path.join(dest, path.lstrip('/'))
-
     if ft == S_IFDIR:
-        os.makedirs(host_path, exist_ok=True)
+        os.makedirs(new_file_path(dest, path), exist_ok=True)
         stats['dirs'] += 1
 
         entries = read_dir_entries(f, part_offset, sb, inode)
@@ -325,10 +324,8 @@ def extract_recursive(f, part_offset, sb, ino, path, dest, stats=None):
 
     elif ft == S_IFREG:
         try:
-            parent_dir = os.path.dirname(host_path)
-            os.makedirs(parent_dir, exist_ok=True)
             data = read_file_data(f, part_offset, sb, inode)
-            with open(host_path, 'wb') as out:
+            with open(new_file_path(dest, path), 'wb') as out:
                 out.write(data)
             stats['files'] += 1
         except Exception as e:
@@ -338,8 +335,7 @@ def extract_recursive(f, part_offset, sb, ino, path, dest, stats=None):
     elif ft == S_IFLNK:
         try:
             target = read_symlink(f, part_offset, sb, inode)
-            parent_dir = os.path.dirname(host_path)
-            os.makedirs(parent_dir, exist_ok=True)
+            host_path = new_file_path(dest, path)
             if os.path.lexists(host_path):
                 os.unlink(host_path)
             os.symlink(target, host_path)

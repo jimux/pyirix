@@ -134,6 +134,10 @@ def extract_recursive(path: str, dest_dir: str, backend: str | None = None,
             "no ISO extraction backend found (install xorriso, bsdtar, or 7z)"
         )
     os.makedirs(dest_dir, exist_ok=True)
+    if os.listdir(dest_dir):
+        # Files that are here already would be deleted after a failed backend,
+        # and would make a backend that extracts nothing look good.
+        raise ValueError(f"the folder for the files of an ISO must be empty: {dest_dir}")
 
     # Try backends in order; accept the FIRST that yields >0 files. We judge
     # success by extracted file count, NOT exit code: xorriso returns nonzero on

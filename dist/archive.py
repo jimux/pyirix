@@ -26,6 +26,7 @@ import subprocess
 from pathlib import Path
 
 from pyirix.dist.idb import IDB, IDBEntry, parse_idb
+from pyirix.hostpath import host_path, new_file_path
 
 
 # Each file record starts with a 2-byte big-endian path length prefix,
@@ -113,9 +114,7 @@ def extract_to_dir(sw_path: str | Path, idb: IDB, output_dir: str | Path,
     for install_path, content in files.items():
         # install_path starts with "/" — strip to make relative.
         rel = install_path.lstrip("/")
-        dst = output_dir / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        with open(dst, "wb") as g:
+        with open(new_file_path(output_dir, rel), "wb") as g:
             g.write(content)
         written += 1
     return written
@@ -304,7 +303,7 @@ def extract_product(install_dir: str | Path, product: str, output_dir: str | Pat
     links = dirs = 0
     for e in idb.entries:
         if e.is_dir:
-            d = output_dir / e.install_path.lstrip("/")
+            d = output_dir / os.path.normpath("/" + e.install_path).lstrip("/")
             if _under_alias_symlink(d, output_dir):
                 # Reached only by resolving through a directory-alias symlink
                 # this same idb declares (e.g. "usr/lib/cron -> ../../etc/cron.d"
@@ -320,7 +319,7 @@ def extract_product(install_dir: str | Path, product: str, output_dir: str | Pat
                 # (e.g. IRIX EOE ships /usr/adm both ways) — leave it as-is
                 pass
         elif e.is_symlink:
-            dst = output_dir / e.install_path.lstrip("/")
+            dst = output_dir / os.path.normpath("/" + e.install_path).lstrip("/")
             if _under_alias_symlink(dst, output_dir):
                 # The parent directory is itself a compatibility alias (e.g.
                 # "X11/Mrm -> ../Mrm"). Some idbs additionally declare
@@ -365,7 +364,6 @@ def extract_product(install_dir: str | Path, product: str, output_dir: str | Pat
             _reconstruct_offsets(sw_bytes, entries)
         for e in entries:
             rel = e.install_path.lstrip("/")
-            dst = output_dir / rel
             if e.size == 0:
                 # Some freeware/GNU-tar-derived idbs carry the tar archive's own
                 # directory-self-member through as a zero-byte "f" entry whose
@@ -386,6 +384,7 @@ def extract_product(install_dir: str | Path, product: str, output_dir: str | Pat
                 continue
             content = extract_one(sw_bytes, e)
             try:
+                dst = host_path(output_dir, rel)
                 if dst.is_symlink():
                     # A real (non-zero-size) file entry always wins over a
                     # symlink some OTHER entry declared at this exact
