@@ -123,6 +123,8 @@ XFS_DA_BLKINFO_SIZE = 12         # forw(4) + back(4) + magic(2) + pad(2)
 XFS_DIR2_BLOCK_MAGIC = 0x58443242  # 'XD2B'
 XFS_DIR2_DATA_MAGIC  = 0x58443244  # 'XD2D'
 XFS_DIR2_FREE_MAGIC  = 0x58443246  # 'XD2F'
+XFS_DIR2_LEAF1_MAGIC = 0xD2F1      # the one index block of a small directory
+XFS_DIR2_LEAFN_MAGIC = 0xD2FF      # an index block under a DA node
 XFS_DIR2_FREE_TAG    = 0xFFFF
 
 # Dir2 data header: magic(4) + 3 bestfree entries (6 bytes each)

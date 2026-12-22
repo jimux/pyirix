@@ -173,16 +173,19 @@ DIR_CHECK_MAX_DIRS = 20000        # bound: a full walk of a 4 GiB fs is seconds,
 
 
 def _dir_block_magics_bad(f, part_offset, sb, inode):
-    """A description of the FIRST block whose header magic is unrecognised, or ''.
+    """A description of the FIRST block whose header magic is wrong, or ''.
 
-    The three legitimate layouts, and where each keeps its magic:
-      V1 leaf        magic 0xFEEB at byte 8   (the IRIX-XFS leaf block)
-      dir2 block     magic 'XD2B' at byte 0
-      dir2 data      magic 'XD2D' at byte 0
-    Anything else is a header read_dir_entries() would silently skip.
+    For a version 2 directory.  Its address space has three parts, and each
+    kind of block belongs to one of them:
+      from 0        entries       'XD2B' or 'XD2D' at byte 0
+      from 32 GB    index         0xD2F1, 0xD2FF or DA node 0xFEBE at byte 8
+      from 64 GB    free space    'XD2F' at byte 0
+    read_dir_entries() silently skips an entry block with any other magic.
     """
-    from pyirix.xfs.constants import (XFS_DIR_LEAF_MAGIC, XFS_DIR2_BLOCK_MAGIC,
-                                      XFS_DIR2_DATA_MAGIC, XFS_DA_NODE_MAGIC)
+    from pyirix.xfs.constants import (
+        XFS_DA_NODE_MAGIC, XFS_DIR2_BLOCK_MAGIC, XFS_DIR2_DATA_MAGIC,
+        XFS_DIR2_FREE_MAGIC, XFS_DIR2_LEAF1_MAGIC, XFS_DIR2_LEAFN_MAGIC,
+        XFS_DIR2_LEAF_OFFSET)
     from pyirix.xfs.ondisk import fsblock_to_offset
     try:
         extents = get_extents(f, part_offset, sb, inode)
@@ -190,24 +193,31 @@ def _dir_block_magics_bad(f, part_offset, sb, inode):
         return "extents unreadable: %s" % e
     if not extents:
         return "no extents"
-    blocksize = sb['sb_blocksize']
-    for _startoff, startblock, blockcount in extents:
+    leaf_start = XFS_DIR2_LEAF_OFFSET // sb['sb_blocksize']
+    per_dirblock = 1 << sb.get('sb_dirblklog', 0)
+    for startoff, startblock, blockcount in extents:
         for blk in range(blockcount):
+            if (startoff + blk) % per_dirblock:
+                continue        # only a directory block's start has a header
             f.seek(fsblock_to_offset(sb, part_offset, startblock + blk))
             head = f.read(16)
             if len(head) < 16:
                 return "short block at fsblock %d" % (startblock + blk)
             m4 = struct.unpack('>I', head[0:4])[0]
             m2 = struct.unpack('>H', head[8:10])[0]
-            if m2 in (XFS_DIR_LEAF_MAGIC, XFS_DA_NODE_MAGIC):
-                # 0xFEEB V1-leaf entry block · 0xFEBE DA B+tree INTERNAL node.
-                # The node is an index, not an entry block; read_dir_entries
-                # refuses it by design, so its presence is not a fault.
-                continue
-            if m4 in (XFS_DIR2_BLOCK_MAGIC, XFS_DIR2_DATA_MAGIC):
-                continue
-            return ("fsblock %d: magic4=0x%08x magic2=0x%04x"
-                    % (startblock + blk, m4, m2))
+            if startoff + blk < leaf_start:
+                part = 'entries'
+                ok = m4 in (XFS_DIR2_BLOCK_MAGIC, XFS_DIR2_DATA_MAGIC)
+            elif startoff + blk < 2 * leaf_start:
+                part = 'index'
+                ok = m2 in (XFS_DIR2_LEAF1_MAGIC, XFS_DIR2_LEAFN_MAGIC,
+                            XFS_DA_NODE_MAGIC)
+            else:
+                part = 'free space'
+                ok = m4 == XFS_DIR2_FREE_MAGIC
+            if not ok:
+                return ("fsblock %d (%s): magic4=0x%08x magic2=0x%04x"
+                        % (startblock + blk, part, m4, m2))
     return ""
 
 
