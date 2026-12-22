@@ -1101,9 +1101,10 @@ class EFSImageBuilder:
             else:
                 print(f"    Checksum OK (0x{checksum:08x})")
 
-            # Check inodes 2 (root) and 3 (dist/)
+            # Check the root and the first inode after it, of whatever type
             ipcg = sb_cgisize * EFS_INOPBB
-            for ino in [2, 3]:
+            for ino in [i for i in (2, 3) if i in inode_table]:
+                planned = struct.unpack('>H', inode_table[ino][0][:2])[0] & S_IFMT
                 cg = ino // ipcg
                 cgbb = (ino >> 2) % sb_cgisize
                 bb = sb_firstcg + cg * sb_cgfsize + cgbb
@@ -1128,10 +1129,12 @@ class EFSImageBuilder:
                       f"nlink={di_nlink} size={di_size} "
                       f"extents={di_numextents}")
 
-                if mode_type != S_IFDIR:
-                    print(f"      ERROR: expected DIR (0o{S_IFDIR:06o})")
+                if mode_type != planned:
+                    print(f"      ERROR: expected type 0o{planned:06o}")
                     errors += 1
-                if di_size & 0x1FF:
+                if mode_type != S_IFDIR:
+                    pass
+                elif di_size & 0x1FF:
                     print(f"      ERROR: i_size & 511 = {di_size & 0x1FF} "
                           f"(must be 0!)")
                     errors += 1
@@ -1191,8 +1194,9 @@ class EFSImageBuilder:
 
         if errors:
             print(f"\n  VERIFICATION FAILED: {errors} error(s)")
-        else:
-            print(f"\n  VERIFICATION PASSED")
+            raise EFSReadbackError(
+                f"{output_path}: {errors} structures do not read back as written")
+        print(f"\n  VERIFICATION PASSED")
 
     def _expected_files(self):
         """The guest path -> bytes map the image must read back as.
