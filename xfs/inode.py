@@ -165,10 +165,12 @@ def set_data_fork(inode, sb, fork_data):
     inode['_raw'] = bytes(raw)
 
 
-def get_extents(f, part_offset, sb, inode):
+def get_extents(f, part_offset, sb, inode, written=False):
     """Get extent list for an XFS inode.
 
-    Returns list of (startoff, startblock, blockcount) tuples.
+    Returns list of (startoff, startblock, blockcount) tuples. ``written`` leaves
+    out extents that are reserved but were never written: they belong to the file
+    and read as zeros, whatever the blocks hold.
     """
     fmt = inode['di_format']
     fork_data, dfork_size = get_data_fork(inode, sb)
@@ -182,12 +184,12 @@ def get_extents(f, part_offset, sb, inode):
                 break
             startoff, startblock, blockcount, flag = parse_bmbt_rec(
                 fork_data[rec_off:rec_off + 16])
-            if blockcount > 0:
+            if blockcount > 0 and not (written and flag):
                 extents.append((startoff, startblock, blockcount))
         return extents
 
     elif fmt == XFS_DINODE_FMT_BTREE:
-        return _btree_get_extents(f, part_offset, sb, fork_data)
+        return _btree_get_extents(f, part_offset, sb, fork_data, written)
 
     return []
 
@@ -253,7 +255,8 @@ def read_file_data(f, part_offset, sb, inode):
     # corrupting the file (e.g. libm.so dropped its section-header tail). Build a
     # size-sized zero buffer and drop each extent at its true position.
     result = bytearray(size)
-    for startoff, startblock, blockcount in extents:
+    for startoff, startblock, blockcount in get_extents(
+            f, part_offset, sb, inode, written=True):
         disk_off = fsblock_to_offset(sb, part_offset, startblock)
         f.seek(disk_off)
         data = f.read(blockcount * blocksize)
@@ -383,7 +386,7 @@ def read_symlink(f, part_offset, sb, inode):
 
 # ── Private: B+tree extent reading ─────────────────────────────────
 
-def _btree_get_extents(f, part_offset, sb, fork_data):
+def _btree_get_extents(f, part_offset, sb, fork_data, written=False):
     """Read extents from a B+tree rooted in the data fork.
 
     Migrated from sgi_fs.py _xfs_btree_get_extents().
@@ -406,7 +409,7 @@ def _btree_get_extents(f, part_offset, sb, fork_data):
                 break
             startoff, startblock, blockcount, flag = parse_bmbt_rec(
                 fork_data[rec_off:rec_off + 16])
-            if blockcount > 0:
+            if blockcount > 0 and not (written and flag):
                 extents.append((startoff, startblock, blockcount))
         return extents
 
@@ -473,7 +476,7 @@ def _btree_get_extents(f, part_offset, sb, fork_data):
                 break
             startoff, startblock, blockcount, flag = parse_bmbt_rec(
                 block_data[rec_off:rec_off + 16])
-            if blockcount > 0:
+            if blockcount > 0 and not (written and flag):
                 extents.append((startoff, startblock, blockcount))
 
         bno = blk_rightsib
