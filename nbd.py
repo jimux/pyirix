@@ -19,6 +19,7 @@ import os
 import socket
 import struct
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Optional
@@ -275,6 +276,10 @@ def _handshake(path: str, readonly: bool = False, timeout: float = 10.0) -> NbdF
         raise
 
 
+# sun_path has 108 bytes on Linux, 104 elsewhere, with the final zero
+SOCKET_PATH_MAX = 103
+
+
 class QemuNbd:
     """Context manager running `qemu-nbd` on a unix socket for one image.
 
@@ -297,6 +302,10 @@ class QemuNbd:
     def __enter__(self):
         self._sockdir = tmp_dir(prefix="nbd_")
         self._sockfile = os.path.join(self._sockdir, "sock")
+        if len(os.fsencode(self._sockfile)) > SOCKET_PATH_MAX:
+            os.rmdir(self._sockdir)
+            self._sockdir = tempfile.mkdtemp(prefix="nbd_", dir="/tmp")
+            self._sockfile = os.path.join(self._sockdir, "sock")
         args = [self.qemu_nbd, "-k", self._sockfile, "-f", "qcow2",
                 "--cache", self.cache]
         if self.readonly:
