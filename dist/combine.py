@@ -232,7 +232,7 @@ def discover_dist_entries(extract_base, version_filter=None):
     """
     extract_base = Path(extract_base)
     if not extract_base.exists():
-        return []
+        return [], set()
 
     # Pass 1: find all directories containing .idb files
     raw = []
@@ -398,6 +398,20 @@ def find_dist_dirs(config=None):
             results.append((cd_name, cd_dir))
 
     return results
+
+
+def missing_from_source(dist_dirs, config=None):
+    """What an image of *dist_dirs* would lack: CDs of *config* that are not
+    there, and files that this user cannot read."""
+    lack = []
+    if config is not None:
+        found = {name for name, _ in dist_dirs}
+        lack += [f"CD {name}" for name in config["cds"] if name not in found]
+    for _name, dist_dir in dist_dirs:
+        for item in sorted(Path(dist_dir).iterdir()):
+            if not item.is_symlink() and item.is_file() and not os.access(item, os.R_OK):
+                lack.append(f"file {item}")
+    return lack
 
 
 def extract_dist_from_image(image_path, output_dir):
@@ -689,6 +703,15 @@ def cmd_build(args):
 
         use_per_cd = config.get("per_cd_layout", False)
 
+    lack = missing_from_source(dist_dirs, None if source_dir else config)
+    if lack:
+        print(f"The image would lack {len(lack)} of its parts:", file=sys.stderr)
+        for what in lack[:20]:
+            print(f"  {what}", file=sys.stderr)
+        if not getattr(args, 'allow_missing', False):
+            print("Not built. --allow-missing builds it all the same.", file=sys.stderr)
+            return 1
+
     if use_per_cd:
         print("Collecting dist files (per-CD layout)...")
         cd_files, total_size = collect_dist_files_per_cd(dist_dirs)
@@ -811,7 +834,9 @@ def cmd_build(args):
         # Use actual EFS fs_size (= firstcg + cgfsize * ncg)
         actual_total = EFS_PARTITION_START + builder.image_blocks
 
-        with open(output_path, 'wb') as out:
+        # An interrupted build must not leave half an image under the name.
+        partial = f"{output_path}.partial"
+        with open(partial, 'wb') as out:
             # Write volume header at sector 0
             vh = build_volume_header(actual_total, EFS_PARTITION_START)
             out.write(vh)
@@ -827,6 +852,7 @@ def cmd_build(args):
                     if not chunk:
                         break
                     out.write(chunk)
+        os.replace(partial, output_path)
 
         final_size = os.path.getsize(output_path)
         print(f"\nCombined image created: {output_path}")
@@ -914,6 +940,7 @@ def cmd_verify(args):
     print(f"Verifying: {image_path}")
     print(f"  Size: {os.path.getsize(image_path) // (1024*1024)}MB\n")
 
+    from pyirix.efs.repair import check_efs
     # Use efs_reader to verify
     from pyirix.efs.reader import (find_efs_partition, read_superblock,
                                     count_files, EFS_ROOT_INODE)
@@ -948,11 +975,16 @@ def cmd_verify(args):
         print(f"  Symlinks: {symlinks}")
         print(f"  Total data: {total // (1024*1024)}MB")
 
-        if files > 0:
-            print("\nImage appears valid.")
-        else:
+        if files == 0:
             print("\nWARNING: No files found — image may be corrupt.")
             return 1
+        report = check_efs(f)
+        if not report.ok:
+            print("\nERROR: the image has faults:")
+            for finding in report.findings:
+                print(f"  {finding}")
+            return 1
+        print("\nNo fault found.")
 
     return 0
 
@@ -965,6 +997,8 @@ def main():
                         help=f'Output image path (default: config-specific)')
     parser.add_argument('--verbose', '-v', action='store_true',
                         help='Verbose output')
+    parser.add_argument('--allow-missing', action='store_true',
+                        help='Build even if CDs are missing or files unreadable')
     parser.add_argument('--source', metavar='DIR',
                         help='Extraction directory to scan for dist content '
                              '(discovers by .idb files, bypasses CONFIGS)')
