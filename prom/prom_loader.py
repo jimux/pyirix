@@ -27,7 +27,7 @@ from .prom_format import (
     jfk4_load_address, jfk4_code_size,
     parse_jksw, jksw_entry_segment, swap_words16,
 )
-from .io4 import locate_jksw_segments
+from .io4 import halfword_sum, io4_segments, locate_jksw_segments
 from .prom_compress import (
     DecompressError, lzw_decompress, rle_decompress,
 )
@@ -70,11 +70,12 @@ class PromMetadata:
     entry_point: int  # Entry point address from header
     part_number: Optional[str]  # SGI part number if detectable
     vectors: Dict[str, int] = field(default_factory=dict)
-    # SN0/SN1 container mapping (None/False for a plain PROM).
+    # Where the code of an SN0/SN1 container or an IO4 PROM is (0 for a plain
+    # PROM). is_container means the SN0/SN1 container only.
     is_container: bool = False
     code_offset: int = 0          # file offset of the MIPS code slice
     code_size: int = 0            # length of the MIPS code slice
-    load_address: int = 0         # 64-bit SN load address (raw)
+    load_address: int = 0         # 64-bit SN load address (raw); IO4: = code_base
     code_base: int = 0            # 32-bit PROM-segment address of code[0]
     mapping_note: str = ""        # human-readable "which mapping" line
 
@@ -476,6 +477,15 @@ def shdr_segment_vma(segment: SHDRSegment, flash: bytes) -> Optional[int]:
     return None
 
 
+def _check_io4_checksum(data: bytes, code: bytes) -> None:
+    """Raise ValueError unless *code* has the checksum in the IO4 header."""
+    declared, actual = int.from_bytes(data[4:8], "big"), halfword_sum(code)
+    if declared != actual:
+        raise ValueError(
+            "IO4 {!r} image: checksum mismatch (computed 0x{:x}, header "
+            "0x{:x})".format(data[:4].decode("latin-1"), actual, declared))
+
+
 def extract_prom_code(data: bytes, endian: str = "big") -> PromCodeImage:
     """Return the MIPS code slice and load address for a PROM image.
 
@@ -632,6 +642,7 @@ def extract_prom_code(data: bytes, endian: str = "big") -> PromCodeImage:
                 "IO4 'JFK4' image has an inconsistent code size (0x{:x}); "
                 "refusing to slice it.".format(size))
         code = data[off:off + size]
+        _check_io4_checksum(data, code)
         note = ("IO4 'JFK4' image: code offset 0x{:x}, size 0x{:x}, load "
                 "0x{:08x}").format(off, size, base)
         if endian != "big":
@@ -652,6 +663,7 @@ def extract_prom_code(data: bytes, endian: str = "big") -> PromCodeImage:
         _layout, offsets = locate_jksw_segments(data, segs)
         offset = offsets[segs.index(seg)]
         code = data[offset:offset + seg.length]
+        _check_io4_checksum(data, code)
         base = prom_code_base(seg.start_address)
         note = ("IO4 'JKSW' image: {} segment(s); entry type 0x{:x}, off "
                 "0x{:x}, size 0x{:x}, start 0x{:016x}, base 0x{:08x}").format(
@@ -844,6 +856,18 @@ def get_prom_metadata(filename: str, use_cache: bool = True) -> Optional[PromMet
     code_offset = code_size = load_address = code_base = 0
     container_entry = 0
     mapping_note = ""
+    is_io4 = detect_prom_format(data) in (FORMAT_IO4_JFK4, FORMAT_IO4_JKSW)
+    if is_io4:
+        try:
+            code = extract_prom_code(data, endian)
+            entry = io4_segments(data)[0].entry
+            code_offset, code_size = code.file_offset, code.code_size
+            code_base = load_address = code.load_address
+            mapping_note = code.mapping_note
+            # JFK4 declares 32-bit addresses, JKSW 64-bit ones
+            container_entry = entry if entry <= 0xFFFFFFFF else prom_code_base(entry)
+        except ValueError:
+            pass        # as below
     if is_container:
         try:
             code = extract_prom_code(data, endian)
@@ -860,7 +884,7 @@ def get_prom_metadata(filename: str, use_cache: bool = True) -> Optional[PromMet
 
     # Extract entry point. A container's classic entry-point offset is absent;
     # its real entry is the segment `entry` field (0xA0), mapped to KSEG1.
-    if is_container:
+    if is_container or is_io4:
         entry_point = container_entry or PROM_BASE
     else:
         entry_point = extract_entry_point(data, endian)
@@ -869,7 +893,7 @@ def get_prom_metadata(filename: str, use_cache: bool = True) -> Optional[PromMet
     part_number = extract_part_number(filename)
 
     # Extract vectors (classic PROM header only; containers have none).
-    vectors = {} if is_container else extract_vectors(data, endian)
+    vectors = {} if is_container or is_io4 else extract_vectors(data, endian)
 
     metadata = PromMetadata(
         filename=filename,

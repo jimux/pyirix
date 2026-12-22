@@ -5,7 +5,8 @@ import pytest
 
 from pyirix.prom.io4 import IO4_SEGINFO_END, halfword_sum
 from pyirix.prom.prom_compress import LZW_MAGIC, DecompressError, lzw_decompress
-from pyirix.prom.prom_loader import detect_endianness, load_prom_code
+from pyirix.prom.prom_loader import (detect_endianness, extract_prom_code,
+                                      get_prom_metadata, load_prom_code)
 from pyirix.prom.vaform import decode_addr_chain
 
 CODE = bytes.fromhex('3c0881b0350803d00100000800000000') * 1024
@@ -74,3 +75,34 @@ def test_address_chains(words, value):
 def test_an_empty_lzw_stream_is_refused():
     with pytest.raises(DecompressError):
         lzw_decompress(struct.pack('>IIII', LZW_MAGIC, 5000, 77, 0) + b'\x1f\x9d\x90')
+
+
+@pytest.mark.parametrize('image, entry', [
+    (jfk4(), 0x81800000), (jksw(), 0xa1b00000), (jksw(first=0x1000), 0xa1b00000)],
+    ids=['jfk4', 'jksw file', 'jksw flash'])
+def test_the_metadata_say_where_the_code_of_an_io4_prom_is(tmp_path, image, entry):
+    path = tmp_path / 'prom.bin'
+    path.write_bytes(image)
+    code = load_prom_code(str(path), use_cache=False)
+    meta = get_prom_metadata(str(path), use_cache=False)
+    assert (meta.code_offset, meta.code_size) == (code.file_offset, len(CODE))
+    assert meta.load_address == meta.code_base == code.load_address
+    assert meta.entry_point == entry
+    assert meta.mapping_note == code.mapping_note != ''
+
+
+def test_the_metadata_of_a_damaged_io4_prom_have_no_mapping(tmp_path):
+    path = tmp_path / 'prom.bin'
+    path.write_bytes(jfk4()[:-4])
+    meta = get_prom_metadata(str(path), use_cache=False)
+    assert (meta.code_offset, meta.code_size, meta.load_address) == (0, 0, 0)
+
+
+@pytest.mark.parametrize('position', [7, -1], ids=['header checksum', 'code'])
+@pytest.mark.parametrize('image', [jfk4(), jksw()], ids=['jfk4', 'jksw'])
+def test_an_io4_prom_with_a_wrong_checksum_is_refused(image, position):
+    extract_prom_code(image)
+    damaged = bytearray(image)
+    damaged[position] ^= 0xff
+    with pytest.raises(ValueError):
+        extract_prom_code(bytes(damaged))
