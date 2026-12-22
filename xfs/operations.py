@@ -5,6 +5,7 @@ Write operations are new.
 """
 
 import copy
+import functools
 import struct
 import time
 
@@ -22,7 +23,7 @@ from pyirix.xfs.superblock import read_superblock, write_superblock, zero_log
 from pyirix.xfs.inode import (
     read_inode, write_inode, init_inode,
     read_file_data, write_file_data, read_symlink,
-    get_extents, set_extents,
+    get_extents, set_extents, fork_blocks,
 )
 from pyirix.xfs.directory import (
     read_dir_entries, read_dir_sf, read_dir_sf_parent,
@@ -33,8 +34,39 @@ from pyirix.xfs.directory import (
     sf_to_v1_leaf, sf_to_dir2_block,
 )
 from pyirix.xfs.ondisk import has_dirv2
-from pyirix.xfs.alloc import alloc_blocks_for_file
+from pyirix.xfs.alloc import alloc_blocks_for_file, free_fsblocks
 from pyirix.xfs.ialloc import alloc_inode, free_inode
+from pyirix.staged import StagedFile
+
+
+def _staged(op):
+    """Run *op* on a staged view; the image and *sb* change only on success."""
+    @functools.wraps(op)
+    def run(f, part_offset, sb, *args, **kwargs):
+        staged, work_sb = StagedFile(f), dict(sb)
+        result = op(staged, part_offset, work_sb, *args, **kwargs)
+        staged.commit()
+        sb.update(work_sb)
+        return result
+    return run
+
+
+def _free_inode_and_blocks(f, part_offset, sb, ino, inode):
+    free_fsblocks(f, part_offset, sb,
+                  fork_blocks(f, part_offset, sb, inode)
+                  + fork_blocks(f, part_offset, sb, inode, 'attr'))
+    free_inode(f, part_offset, sb, ino)
+
+
+def _add_links(f, part_offset, sb, ino, inode, change):
+    """Change the link count.  Version 1 inodes keep it in di_onlink."""
+    links = inode['di_onlink' if inode['di_version'] == 1 else 'di_nlink'] + change
+    inode['di_nlink'] = links
+    if inode['di_version'] == 1:
+        if links > 0xFFFF:
+            raise XFSError("too many links for a version 1 inode")
+        inode['di_onlink'] = links
+    write_inode(f, part_offset, sb, ino, inode)
 
 
 # ── Path Resolution ─────────────────────────────────────────────────
@@ -353,6 +385,7 @@ def extract_recursive(f, part_offset, sb, ino, path, dest, stats=None):
 
 # ── Write Operations ────────────────────────────────────────────────
 
+@_staged
 def create_file(f, part_offset, sb, path, data, mode=0o100644, uid=0, gid=0):
     """Create a new regular file at path with given data.
 
@@ -400,6 +433,7 @@ def create_file(f, part_offset, sb, path, data, mode=0o100644, uid=0, gid=0):
     return new_ino
 
 
+@_staged
 def write_file(f, part_offset, sb, path, data):
     """Overwrite an existing file's contents.
 
@@ -425,6 +459,7 @@ def write_file(f, part_offset, sb, path, data):
     zero_log(f, part_offset, sb)
 
 
+@_staged
 def create_symlink(f, part_offset, sb, path, target, uid=0, gid=0):
     """Create a symbolic link at `path` pointing at `target`.
 
@@ -464,6 +499,7 @@ def create_symlink(f, part_offset, sb, path, target, uid=0, gid=0):
     return new_ino
 
 
+@_staged
 def mknod(f, part_offset, sb, path, mode, rdev, uid=0, gid=0):
     """Create a character or block device node.
 
@@ -508,11 +544,11 @@ def read_dev(f, part_offset, sb, path):
     return struct.unpack('>I', inode['_raw'][100:104])[0]
 
 
+@_staged
 def delete_file(f, part_offset, sb, path):
-    """Delete a regular file.
+    """Remove one name of a regular file or symlink.
 
-    Frees the inode and removes the directory entry.
-    Does NOT free data blocks (simplification for our use case).
+    With the last name the inode and all blocks of the file are freed.
     """
     ino = resolve_path(f, part_offset, sb, path)
     if ino is None:
@@ -529,13 +565,17 @@ def delete_file(f, part_offset, sb, path):
     # Remove directory entry
     _remove_dir_entry(f, part_offset, sb, parent_ino, basename)
 
-    # Free the inode
-    free_inode(f, part_offset, sb, ino)
+    links = inode['di_onlink' if inode['di_version'] == 1 else 'di_nlink']
+    if links > 1:
+        _add_links(f, part_offset, sb, ino, inode, -1)
+    else:
+        _free_inode_and_blocks(f, part_offset, sb, ino, inode)
 
     write_superblock(f, part_offset, sb)
     zero_log(f, part_offset, sb)
 
 
+@_staged
 def mkdir(f, part_offset, sb, path, mode=0o40755, uid=0, gid=0):
     """Create a new directory at path.
 
@@ -569,12 +609,7 @@ def mkdir(f, part_offset, sb, path, mode=0o40755, uid=0, gid=0):
 
     # Increment parent nlink
     parent_inode = read_inode(f, part_offset, sb, parent_ino)
-    if parent_inode:
-        parent_inode['di_nlink'] += 1
-        # Keep the v1 link-count field (di_onlink) in sync — a V1 inode reader
-        # (IRIX) reads di_onlink, not di_nlink.
-        parent_inode['di_onlink'] = min(parent_inode['di_nlink'], 0xFFFF)
-        write_inode(f, part_offset, sb, parent_ino, parent_inode)
+    _add_links(f, part_offset, sb, parent_ino, parent_inode, 1)
 
     write_superblock(f, part_offset, sb)
     zero_log(f, part_offset, sb)
@@ -582,6 +617,7 @@ def mkdir(f, part_offset, sb, path, mode=0o40755, uid=0, gid=0):
     return new_ino
 
 
+@_staged
 def rmdir(f, part_offset, sb, path):
     """Remove an empty directory."""
     ino = resolve_path(f, part_offset, sb, path)
@@ -606,18 +642,15 @@ def rmdir(f, part_offset, sb, path):
 
     # Decrement parent nlink
     parent_inode = read_inode(f, part_offset, sb, parent_ino)
-    if parent_inode and parent_inode['di_nlink'] > 1:
-        parent_inode['di_nlink'] -= 1
-        parent_inode['di_onlink'] = min(parent_inode['di_nlink'], 0xFFFF)
-        write_inode(f, part_offset, sb, parent_ino, parent_inode)
+    _add_links(f, part_offset, sb, parent_ino, parent_inode, -1)
 
-    # Free the inode
-    free_inode(f, part_offset, sb, ino)
+    _free_inode_and_blocks(f, part_offset, sb, ino, inode)
 
     write_superblock(f, part_offset, sb)
     zero_log(f, part_offset, sb)
 
 
+@_staged
 def chmod(f, part_offset, sb, path, mode):
     """Change file mode (permissions only, not type bits)."""
     ino = resolve_path(f, part_offset, sb, path)
@@ -634,6 +667,7 @@ def chmod(f, part_offset, sb, path, mode):
     write_inode(f, part_offset, sb, ino, inode)
 
 
+@_staged
 def chown(f, part_offset, sb, path, uid, gid):
     """Change file owner and group."""
     ino = resolve_path(f, part_offset, sb, path)

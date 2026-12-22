@@ -86,12 +86,16 @@ def zero_log(f, part_offset, sb):
     log_offset = fsblock_to_offset(sb, part_offset, logstart)
     log_size = logblocks * blocksize
 
-    # Write zeros in 64KB chunks
-    chunk = b'\x00' * min(65536, log_size)
-    f.seek(log_offset)
-    remaining = log_size
-    while remaining > 0:
-        n = min(len(chunk), remaining)
-        f.write(chunk[:n])
-        remaining -= n
+    # Every write operation comes here, and an IRIX log is 30 MB or more.  *sb*
+    # belongs to one opened file system, so once is enough.
+    if sb.get('_log_zeroed'):
+        return
+    zeros = bytes(65536)
+    for at in range(log_offset, log_offset + log_size, len(zeros)):
+        n = min(len(zeros), log_offset + log_size - at)
+        f.seek(at)
+        if f.read(n) != zeros[:n]:
+            f.seek(at)
+            f.write(zeros[:n])
+    sb['_log_zeroed'] = True
     f.flush()

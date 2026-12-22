@@ -71,6 +71,7 @@ XFS_SB_DADDR   = 0               # superblock copy
 XFS_AGF_DADDR  = 1               # AGF
 XFS_AGI_DADDR  = 2               # AGI
 XFS_AGFL_DADDR = 3               # free list
+XFS_AGFL_SIZE = 128              # entries in its 512-byte sector
 
 # AGF B+tree indices
 XFS_BTNUM_BNO = 0                # by block number

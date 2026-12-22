@@ -13,6 +13,7 @@ from pyirix.xfs.constants import (
     S_IFMT, S_IFLNK, S_IFDIR, S_IFREG,
     XFSCorruptionError, XFSDataNotFlushedError,
 )
+from pyirix.xfs.alloc import free_fsblocks
 from pyirix.xfs.ondisk import (
     parse_inode_core, pack_inode_core,
     parse_bmbt_rec, pack_bmbt_rec,
@@ -265,6 +266,63 @@ def read_file_data(f, part_offset, sb, inode):
     return bytes(result)
 
 
+def fork_blocks(f, part_offset, sb, inode, fork='data'):
+    """Every block a fork owns, as (fsblock, count): extents and tree blocks.
+
+    For freeing them, so anything unexpected raises instead of being skipped.
+    """
+    raw = inode['_raw'][:sb['sb_inodesize']]
+    start = inode['_data_fork_offset']
+    attr = start + inode['di_forkoff'] * 8 if inode['di_forkoff'] else len(raw)
+    if fork == 'data':
+        fmt, count, area = inode['di_format'], inode['di_nextents'], raw[start:attr]
+    else:
+        fmt, count, area = inode['di_aformat'], inode['di_anextents'], raw[attr:]
+        if not area:
+            return []
+    if fmt not in (XFS_DINODE_FMT_EXTENTS, XFS_DINODE_FMT_BTREE):
+        return []
+    if fork == 'data' and inode['di_flags'] & 1:
+        raise XFSCorruptionError("realtime files are not supported")
+    owned, records = [], []
+
+    def leaf(data, at, n):
+        if at + n * 16 > len(data):
+            raise XFSCorruptionError(f"{fork} fork: {n} extents do not fit")
+        for i in range(n):
+            _off, block, length, _flag = parse_bmbt_rec(data[at + i * 16:at + i * 16 + 16])
+            records.append((block, length))
+
+    def children(data, at, n, level):
+        most = (len(data) - at) // 16
+        if n > most or not 0 < level < 10:
+            raise XFSCorruptionError(f"{fork} fork: bad extent tree")
+        for child in struct.unpack_from(f'>{n}Q', data, at + most * 8):
+            f.seek(fsblock_to_offset(sb, part_offset, child))
+            block = f.read(sb['sb_blocksize'])
+            if len(block) < sb['sb_blocksize']:
+                raise XFSCorruptionError(f"{fork} fork: block {child} is past the end")
+            magic, lev, cnt = struct.unpack_from('>IHH', block)
+            if magic != XFS_BMAP_MAGIC or lev != level - 1:
+                raise XFSCorruptionError(f"{fork} fork: bad tree block {child}")
+            owned.append((child, 1))
+            if lev:
+                children(block, 24, cnt, lev)
+            else:
+                leaf(block, 24, cnt)
+
+    if fmt == XFS_DINODE_FMT_EXTENTS:
+        leaf(area, 0, count)
+    else:
+        level, n = struct.unpack_from('>HH', area)
+        children(area, 4, n, level)
+        if len(records) != count:
+            raise XFSCorruptionError(
+                f"{fork} fork: {len(records)} extents in the tree, "
+                f"{count} in the inode")
+    return owned + records
+
+
 def write_file_data(f, part_offset, sb, inode, ino, data, alloc_fn):
     """Write file data to an XFS inode — ALWAYS as extents.
 
@@ -272,7 +330,9 @@ def write_file_data(f, part_offset, sb, inode, ino, data, alloc_fn):
     regular files: the kernel flags such inodes as
     "corrupt inode (local format for regular file)" and fails the read.
     (Inline is only legal for directories' short form and symlinks.)
-    So even one-byte files get a full data block.
+    So even one-byte files get a full data block; an empty file has none.
+
+    The blocks the inode had before are freed first.
 
     alloc_fn(f, part_offset, sb, count) -> list of (fsblock, count) tuples.
 
@@ -282,15 +342,10 @@ def write_file_data(f, part_offset, sb, inode, ino, data, alloc_fn):
 
     # Need extent-based storage
     blocks_needed = (len(data) + blocksize - 1) // blocksize
-    if blocks_needed == 0:
-        blocks_needed = 1
 
-    # Free old extents first
-    if inode['di_format'] == XFS_DINODE_FMT_EXTENTS and inode['di_nextents'] > 0:
-        old_extents = get_extents(f, part_offset, sb, inode)
-        # TODO: free old blocks via free_fn
-    elif inode['di_format'] == XFS_DINODE_FMT_LOCAL:
-        pass  # no blocks to free
+    # The attribute fork keeps its blocks, and di_nblocks counts them.
+    attr_blocks = sum(n for _b, n in fork_blocks(f, part_offset, sb, inode, 'attr'))
+    free_fsblocks(f, part_offset, sb, fork_blocks(f, part_offset, sb, inode))
 
     # Allocate new blocks
     allocations = alloc_fn(f, part_offset, sb, blocks_needed)
@@ -316,6 +371,7 @@ def write_file_data(f, part_offset, sb, inode, ino, data, alloc_fn):
         file_off += count
 
     set_extents(inode, sb, extents)
+    inode['di_nblocks'] += attr_blocks
     inode['di_size'] = len(data)
 
 
@@ -387,7 +443,8 @@ def _btree_get_extents(f, part_offset, sb, fork_data):
         cur_level = blk_level
         if cur_level > 0:
             # Internal — follow first pointer
-            ptr_start = 24 + blk_numrecs * 8
+            # pointers follow the room for ALL keys, not the keys in use
+            ptr_start = 24 + (blocksize - 24) // 16 * 8
             if ptr_start + 8 > len(block_data):
                 return []
             bno = struct.unpack('>Q', block_data[ptr_start:ptr_start + 8])[0]
