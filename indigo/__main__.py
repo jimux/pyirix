@@ -8,7 +8,8 @@
 
 `import` accepts any mix of the supported source formats (dist tree, EFS/ISO
 CD image, .tardist, IRIX disk image, plain root tree); later sources add to /
-overwrite earlier ones in the same data root. `verify` checks presence, min
+overwrite earlier ones in the same data root; exit status 1 means that some
+files could not be imported. `verify` checks presence, min
 counts and format sanity of an already-populated data root. `make-package`
 builds the private, arch-independent `irix-assets` rpm/deb/tgz from a
 populated data root so a reinstall is one package install (NON-REDISTRIBUTABLE:
@@ -42,6 +43,10 @@ def _cmd_import(args) -> int:
         if st.per_category:
             cats = ", ".join(f"{k}={v}" for k, v in sorted(st.per_category.items()))
             print(f"      {cats}")
+        for line in st.failed[:20]:
+            print(f"      error: {line}", file=sys.stderr)
+        if len(st.failed) > 20:
+            print(f"      error: and {len(st.failed) - 20} more", file=sys.stderr)
     cats = receipt.get("categories", {})
     print("  final category counts:")
     for name, info in cats.items():
@@ -50,7 +55,7 @@ def _cmd_import(args) -> int:
         print(f"  post-step {post.get('step')}: {post.get('status')}"
               + (f" ({len(post.get('dirs', []))} dirs)"
                  if post.get('dirs') else ""))
-    return 0
+    return 1 if any(st.errors for st in stats) else 0
 
 
 def _cmd_verify(args) -> int:

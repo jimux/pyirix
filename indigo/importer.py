@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+from pyirix.hostpath import host_path, new_file_path
 from pyirix.indigo import manifest as M
 from pyirix.indigo.config import resolve_data_root
 from pyirix.indigo.providers import FileProvider, HostFileProvider, _norm
@@ -71,8 +72,13 @@ class ImportStats:
     symlinks: int = 0
     dirs: int = 0
     errors: int = 0
+    failed: list = field(default_factory=list)         # "path: reason", in order
     per_category: dict = field(default_factory=dict)   # name -> count written
     products: list = field(default_factory=list)
+
+    def fail(self, path: str, why, count: int = 1):
+        self.errors += count
+        self.failed.append(f"{path}: {why}")
 
 
 # ── layout detection ─────────────────────────────────────────────────────
@@ -121,11 +127,7 @@ def detect_mode(provider: FileProvider) -> tuple[str, list]:
 def _write_file(dest_root: str, rel: str, data: bytes,
                 file_map: dict, source_id: str):
     rel = _norm(rel)
-    dst = os.path.join(dest_root, rel)
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
-    # If an existing symlink occupies the path, remove it first.
-    if os.path.islink(dst):
-        os.unlink(dst)
+    dst = new_file_path(dest_root, rel)
     with open(dst, "wb") as f:
         f.write(data)
     file_map[rel] = {
@@ -136,10 +138,15 @@ def _write_file(dest_root: str, rel: str, data: bytes,
     }
 
 
+def _make_dir(dest_root: str, rel: str):
+    # "/." : a link at the end is followed too, below the data root
+    os.makedirs(host_path(dest_root, rel + "/."), exist_ok=True)
+
+
 def _write_symlink(dest_root: str, rel: str, target: str,
                    file_map: dict, source_id: str):
     rel = _norm(rel)
-    dst = os.path.join(dest_root, rel)
+    dst = host_path(dest_root, rel)
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     if os.path.lexists(dst):
         if os.path.isdir(dst) and not os.path.islink(dst):
@@ -169,8 +176,7 @@ def _import_installed(provider: FileProvider, dest_root: str,
         for rel, kind in provider.walk(entry.prefix):
             try:
                 if kind == "d":
-                    os.makedirs(os.path.join(dest_root, _norm(rel)),
-                                exist_ok=True)
+                    _make_dir(dest_root, rel)
                     st.dirs += 1
                 elif kind == "l":
                     target = provider.readlink(rel)
@@ -182,8 +188,8 @@ def _import_installed(provider: FileProvider, dest_root: str,
                     _write_file(dest_root, rel, data, file_map, source_id)
                     st.files += 1
                     cat_count += 1
-            except Exception:
-                st.errors += 1
+            except Exception as exc:
+                st.fail(rel, exc)
         st.per_category[entry.name] = cat_count
     return st
 
@@ -199,8 +205,8 @@ def _import_dist(provider: FileProvider, products: list, dest_root: str,
         idb_rel = f"{prod_dir}/{product}.idb" if prod_dir else f"{product}.idb"
         try:
             idb = parse_idb_bytes(provider.read(idb_rel), product=product)
-        except Exception:
-            st.errors += 1
+        except Exception as exc:
+            st.fail(idb_rel, exc)
             continue
 
         # Collect only entries our manifest owns, grouped by owning archive.
@@ -212,30 +218,31 @@ def _import_dist(provider: FileProvider, products: list, dest_root: str,
             if only is not None and me.name not in only:
                 continue
             if e.is_dir:
-                os.makedirs(os.path.join(dest_root,
-                                         e.install_path.lstrip("/")),
-                            exist_ok=True)
-                st.dirs += 1
+                try:
+                    _make_dir(dest_root, e.install_path)
+                    st.dirs += 1
+                except OSError as exc:
+                    st.fail(e.install_path, exc)
             elif e.is_symlink:
                 try:
                     _write_symlink(dest_root, e.install_path,
                                    e.target or "", file_map, source_id)
                     st.symlinks += 1
                     st.per_category[me.name] = st.per_category.get(me.name, 0) + 1
-                except Exception:
-                    st.errors += 1
+                except Exception as exc:
+                    st.fail(e.install_path, exc)
             elif e.is_file:
                 wanted_by_archive.setdefault(archive_of_entry(e), []).append((me, e))
 
         for archive, items in wanted_by_archive.items():
             arch_rel = f"{prod_dir}/{archive}" if prod_dir else archive
             if not provider.exists(arch_rel):
-                st.errors += len(items)
+                st.fail(arch_rel, f"missing, {len(items)} files", len(items))
                 continue
             try:
                 sw_bytes = provider.read(arch_rel)
-            except Exception:
-                st.errors += len(items)
+            except Exception as exc:
+                st.fail(arch_rel, exc, len(items))
                 continue
             entries = [e for _, e in items]
             if entries and all(e.offset == 0 for e in entries):
@@ -250,8 +257,8 @@ def _import_dist(provider: FileProvider, products: list, dest_root: str,
                                 file_map, source_id)
                     st.files += 1
                     st.per_category[me.name] = st.per_category.get(me.name, 0) + 1
-                except Exception:
-                    st.errors += 1
+                except Exception as exc:
+                    st.fail(e.install_path, exc)
     return st
 
 
