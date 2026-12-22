@@ -152,3 +152,56 @@ def test_staged_file_reads_like_the_file_it_becomes():
     assert real.getvalue() == base
     staged.commit()
     assert real.getvalue() == model.getvalue()
+
+
+def _links(f, sb):
+    """{directory inode: (links it says, links by counting names)}."""
+    said, seen = {}, {}
+    todo, done = [2], set()
+    while todo:
+        ino = todo.pop()
+        done.add(ino)
+        inode = reader.read_inode(f, 0, sb, ino)
+        said[ino] = inode['nlink']
+        for ext in reader.get_all_extents(f, 0, inode):
+            for bn in range(ext['bn'], ext['bn'] + ext['length']):
+                f.seek(bn * 512)
+                block = f.read(512)
+                assert block[:2] == b"\xbe\xef"
+                for slot in block[4:4 + block[3]]:
+                    child = struct.unpack_from('>I', block, slot * 2)[0]
+                    name = block[slot * 2 + 5:slot * 2 + 5 + block[slot * 2 + 4]]
+                    kind = reader.read_inode(f, 0, sb, child)['mode'] >> 12
+                    if kind == 4:
+                        seen[child] = seen.get(child, 0) + 1
+                        if name not in (b".", b".."):
+                            assert child not in done
+                            todo.append(child)
+    return {i: (n, seen[i]) for i, n in said.items()}
+
+
+def test_mkdir(tmp_path):
+    p, files = _build(tmp_path, blocks=9000)
+    with open(p, "r+b") as f:
+        sb = reader.read_superblock(f, 0)
+        made = [ops.mkdir(f, 0, sb, d, uid=3, gid=4) for d in ("/n", "/n/deep", "/d1/n")]
+        for i in range(60):                      # the parent grows past one block
+            ops.mkdir(f, 0, sb, f"/n/directory_{i:02d}")
+        files["/n/deep/f"] = b"deep" * 900
+        ops.create_file(f, 0, sb, "/n/deep/f", files["/n/deep/f"])
+        inode = reader.read_inode(f, 0, sb, made[1])
+        assert (oct(inode['mode']), inode['uid'], inode['gid']) == ('0o40755', 3, 4)
+        for path, data in files.items():
+            ino = ops.resolve_path(f, 0, sb, path)
+            assert reader.read_file_data(f, 0, sb, reader.read_inode(f, 0, sb, ino)) == data
+        links = _links(f, sb)
+        assert len(links) == 1 + 3 + 63
+        assert all(said == counted for said, counted in links.values()), links
+        _consistent(f)
+        for bad in ("/n", "/nowhere/n", "/n/" + "x" * 256):
+            f.seek(0)
+            before = f.read()
+            with pytest.raises(ops.EFSError):
+                ops.mkdir(f, 0, sb, bad)
+            f.seek(0)
+            assert f.read() == before
