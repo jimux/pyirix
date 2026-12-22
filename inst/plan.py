@@ -4,7 +4,7 @@ ordered, reviewable install plan before anything is written.
 M1 builds the plan directly from the idb install records: products in
 alphabetical order, files in idb order (directories before files, as the idb
 is written).  Dependency-ordered sequencing, selection sets, and conflict
-reporting arrive in M2 on top of ``pyirix.dist``'s analyzer/InstSimulator
+reporting arrive in M2 on top of ``pyirix.dist``'s ``Corpus``
 semantics.
 
 The plan is the review surface: it is JSON (``InstallPlan.to_json``) and is

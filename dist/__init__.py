@@ -16,7 +16,6 @@ from pyirix.dist.parser import (
 )
 from pyirix.dist.pkg_analyzer import (
     run_preflight,
-    InstSimulator,
     PackageDatabase,
     FamilyResolver,
     DepExprParser,

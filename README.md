@@ -77,7 +77,7 @@ In-depth guides live in [`docs/`](docs/). Each subpackage's full API, usage, CLI
 | `pyirix.xfs.constants` | Magic numbers, format codes, `XFSError` hierarchy |
 | `pyirix.dist.analyzer` | Extracted-CD scan: subsystem catalog, text-scan deps, conflicts |
 | `pyirix.dist.parser` | Binary spec parser + `Corpus` index + conflict report (version ranges) |
-| `pyirix.dist.pkg_analyzer` | `DepExprParser`, `InstSimulator`, SQLite `PackageDatabase`, `FamilyResolver` |
+| `pyirix.dist.pkg_analyzer` | `DepExprParser`, SQLite `PackageDatabase`, `FamilyResolver` |
 | `pyirix.dist.pkg_selector` | Curses TUI for family selection and CD-set resolution |
 | `pyirix.dist.combine` | Build a combined bootable EFS install image from dist dirs |
 | `pyirix.dist.idb` | Structured `.idb` manifest parser (`IDB`/`IDBEntry`) |

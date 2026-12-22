@@ -5,8 +5,7 @@ Reads IRIX dist directories and tardist files, extracts full dependency
 metadata including V630 binary prereq tables, and predicts inst conflicts
 for a target hardware configuration before installation.
 
-The key feature over irix_pkg_analyzer.py's InstSimulator is that this library
-parses the V630 binary prereq table format, which encodes version-range
+It parses the V630 binary prereq table format, which encodes version-range
 constraints (min_ver/max_ver) that cause most real-world install conflicts.
 
 Usage:
@@ -31,7 +30,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 from pyirix.dist.analyzer import parse_idb_subsystems
 from pyirix.dist.idb import SUBSYS_RE
 from pyirix.dist.pkg_analyzer import (
-    DepExprParser, TARGET_CONFIGS, TargetConfig,
+    DepExprParser, EFSImageScanner, TARGET_CONFIGS, TargetConfig,
     parse_idb_hardware,
 )
 
@@ -45,14 +44,18 @@ class Prereq:
     sub_type: str     # "sw"
     sub_name: str     # "base"
     min_ver: int      # 0 = no minimum
-    max_ver: int      # 0x7fffffff = no maximum
+    max_ver: int      # 0x7fffffff or 0 = no maximum
 
     @property
     def subsystem_name(self) -> str:
         return f"{self.product}.{self.sub_type}.{self.sub_name}"
 
     def version_satisfied(self, installed_ver: int) -> bool:
-        return self.min_ver <= installed_ver <= self.max_ver
+        return self.overlaps(installed_ver, installed_ver)
+
+    def overlaps(self, low: int, high: int) -> bool:
+        # motif21_dev of 6.5.5 has 1275030520..0, which no version could meet
+        return self.min_ver <= high and (low <= self.max_ver or self.max_ver == 0)
 
 
 @dataclass
@@ -72,6 +75,7 @@ class Subsystem:
     prereq_groups: list = field(default_factory=list)   # list[list[Prereq]]
     # Older subsystems (and versions of them) that this one takes the place of.
     replaces: list = field(default_factory=list)        # list[Prereq]
+    idb_key: str = ''   # which .idb of the corpus lists its files
 
 
 @dataclass
@@ -125,6 +129,8 @@ class SubsystemConflictReport:
     """Result of a corpus conflict analysis."""
     conflicts: list     # list[Conflict]
     keep_set: set       # set[str] — subsystem names to `keep` before `go`
+    selected: int = 0       # subsystems 'install standard' takes
+    install_size: int = 0   # bytes of their files for this hardware
 
     def summary(self) -> str:
         by_kind = defaultdict(int)
@@ -505,6 +511,7 @@ class Corpus:
     def __init__(self):
         self._subsystems: dict = {}    # name -> Subsystem (newest version wins)
         self._idb_texts: dict = {}     # idb_key -> idb_text_string (for hw analysis)
+        self._replaced: dict = {}      # old name -> list[Prereq], of all versions loaded
 
     # ── Loaders ───────────────────────────────────────────────────────────────
 
@@ -525,85 +532,88 @@ class Corpus:
         if not dist_dir.exists():
             return 0
 
-        count = 0
-        source = str(dist_dir)
-
-        # ── Pass 1: spec files ────────────────────────────────────────────
-        # Map: spec_stem -> version (ver1 from spec), subsys_name -> Subsystem
-        spec_by_stem: dict = {}   # stem -> version (ver1)
-        spec_subs: dict = {}      # subsys_name -> Subsystem
-
+        specs, idbs = {}, {}
         for entry in sorted(dist_dir.iterdir()):
-            if not entry.is_file() or entry.suffix.lower() in _SKIP_EXT:
+            suffix = entry.suffix.lower()
+            if not entry.is_file() or (suffix in _SKIP_EXT and suffix != '.idb'):
                 continue
             try:
-                header = entry.read_bytes()[:5]
+                if suffix == '.idb':
+                    idbs[entry.stem] = entry.read_bytes()
+                    continue
+                with open(entry, 'rb') as f:
+                    if f.read(5) == b'pd001':
+                        specs[entry.name] = b'pd001' + f.read()
             except OSError:
                 continue
-            if header != b'pd001':
-                continue
-            try:
-                data = entry.read_bytes()
-            except OSError:
-                continue
+        return self._add(str(dist_dir), specs, idbs)
 
-            stem = entry.name  # no extension for spec files
-            subs = parse_spec(data, source=str(entry))
-            for sub in subs:
-                sub.dist_source = source
+    def _add(self, source: str, specs: dict, idbs: dict) -> int:
+        """Add the products of one source: {stem: bytes} of its spec and .idb files.
+
+        Every subsystem in an .idb goes into the corpus.  Those the spec does
+        not name get its version.  Returns subsystem count added/updated.
+        """
+        count = 0
+        versions, spec_subs = {}, {}
+        for stem, data in specs.items():
+            subs = parse_spec(data, source=f"{source}/{stem}")
             if subs:
                 # All subsystems in a spec share the same ver1; use the first
-                spec_by_stem[stem] = subs[0].version
+                versions[stem] = subs[0].version
             for sub in subs:
+                sub.dist_source = source
                 spec_subs[sub.name] = sub
 
-        # ── Pass 2: IDB files ─────────────────────────────────────────────
-        # Every subsystem in the IDB goes into the corpus.  For subsystems
-        # already found in the spec file we use their spec entry (which has
-        # prereqs and version).  For IDB-only subsystems we synthesise an
-        # entry using the version from the companion spec file.
-
-        for entry in sorted(dist_dir.iterdir()):
-            if not entry.is_file() or entry.suffix.lower() != '.idb':
-                continue
-
-            stem = entry.stem   # "eoe" from "eoe.idb"
-            ver_for_product = spec_by_stem.get(stem, 0)
-
-            try:
-                idb_text = entry.read_text(encoding='latin-1', errors='replace')
-            except OSError:
-                continue
-
-            self._idb_texts[str(entry)] = idb_text
-            idb_counts = _parse_idb_text(idb_text)
-
-            for sub_name, (fc, isz) in idb_counts.items():
-                if sub_name in spec_subs:
-                    sub = spec_subs[sub_name]
-                    sub.file_count = fc
-                    sub.install_size = isz
-                else:
-                    parts = sub_name.split('.')
+        for stem, raw in idbs.items():
+            idb_text = raw.decode('latin-1')
+            idb_key = f"{source}::{stem}"
+            self._idb_texts[idb_key] = idb_text
+            for sub_name, (files, size) in _parse_idb_text(idb_text).items():
+                sub = spec_subs.get(sub_name)
+                if sub is None:
+                    product, sub_type, last = sub_name.split('.', 2)
                     sub = Subsystem(
-                        name=sub_name,
-                        product=parts[0],
-                        sub_type=parts[1] if len(parts) > 1 else 'sw',
-                        sub_name=parts[2] if len(parts) > 2 else (parts[-1] if parts else sub_name),
-                        version=ver_for_product,
-                        file_count=fc,
-                        install_size=isz,
-                        prereqs=[],
-                        hw_expr='',
-                        dist_source=source,
-                    )
-
+                        name=sub_name, product=product, sub_type=sub_type,
+                        sub_name=last, version=versions.get(stem, 0),
+                        file_count=0, install_size=0, prereqs=[], hw_expr='',
+                        dist_source=source)
+                sub.file_count, sub.install_size, sub.idb_key = files, size, idb_key
+                for old in sub.replaces:
+                    self._replaced.setdefault(old.subsystem_name, []).append(old)
                 existing = self._subsystems.get(sub_name)
                 if existing is None or sub.version > existing.version:
                     self._subsystems[sub_name] = sub
                     count += 1
-
         return count
+
+    def load_image(self, image_path: Path) -> int:
+        """Load all products from an EFS disk image, wherever they lie in it.
+
+        Raises OSError or ValueError if the image cannot be read as EFS.
+        """
+        from pyirix.efs import reader as efs
+        image_path = Path(image_path)
+        folders: dict = {}      # path in the image -> (specs, idbs)
+        with open(image_path, 'rb') as f:
+            part = efs.find_efs_partition(f)
+            if not part:
+                raise ValueError(f"No EFS partition in {image_path.name}")
+            sb = efs.read_superblock(f, part[0])
+            if not sb or not efs.read_inode(f, part[0], sb, efs.EFS_ROOT_INODE):
+                raise ValueError(f"Invalid EFS filesystem in {image_path.name}")
+            found = []
+            EFSImageScanner()._find_specs_recursive(
+                f, efs, part[0], sb, efs.EFS_ROOT_INODE, '', found, max_depth=6)
+            for name, data, siblings, path in found:
+                specs, idbs = folders.setdefault(path, ({}, {}))
+                specs[name] = data
+                for other, ino in siblings:
+                    if other == name + '.idb':
+                        idbs[name] = efs.read_file_data(
+                            f, part[0], sb, efs.read_inode(f, part[0], sb, ino)) or b''
+        return sum(self._add(f"{image_path}:/{path}", specs, idbs)
+                   for path, (specs, idbs) in folders.items())
 
     def load_dirs(self, dist_dirs: list) -> int:
         """Load from multiple dist directories.  Returns total count added."""
@@ -667,53 +677,7 @@ class Corpus:
                         stem = Path(basename).stem if suffix else basename
                         spec_bytes[stem] = content
 
-                # ── Pass 1: build spec_subs and stem→version ──────────────
-                spec_by_stem: dict = {}
-                spec_subs: dict = {}
-                for stem, data in spec_bytes.items():
-                    subs = parse_spec(data, source=source)
-                    if subs:
-                        spec_by_stem[stem] = subs[0].version
-                    for sub in subs:
-                        spec_subs[sub.name] = sub
-
-                # ── Pass 2: IDB files for complete subsystem list ─────────
-                for stem, raw_idb in idb_bytes.items():
-                    try:
-                        idb_text = raw_idb.decode('latin-1', errors='replace')
-                    except Exception:
-                        continue
-
-                    idb_key = f"{source}::{stem}"
-                    self._idb_texts[idb_key] = idb_text
-                    idb_counts = _parse_idb_text(idb_text)
-                    ver_for_product = spec_by_stem.get(stem, 0)
-
-                    for sub_name, (fc, isz) in idb_counts.items():
-                        if sub_name in spec_subs:
-                            sub = spec_subs[sub_name]
-                            sub.file_count = fc
-                            sub.install_size = isz
-                        else:
-                            parts = sub_name.split('.')
-                            sub = Subsystem(
-                                name=sub_name,
-                                product=parts[0],
-                                sub_type=parts[1] if len(parts) > 1 else 'sw',
-                                sub_name=(parts[2] if len(parts) > 2
-                                          else (parts[-1] if parts else sub_name)),
-                                version=ver_for_product,
-                                file_count=fc,
-                                install_size=isz,
-                                prereqs=[],
-                                hw_expr='',
-                                dist_source=source,
-                            )
-
-                        existing = self._subsystems.get(sub_name)
-                        if existing is None or sub.version > existing.version:
-                            self._subsystems[sub_name] = sub
-                            count += 1
+            count = self._add(source, spec_bytes, idb_bytes)
 
         except (tarfile.TarError, OSError):
             pass
@@ -761,12 +725,12 @@ class Corpus:
         installed = self._subsystems.get(needs)
         if installed is None:
             # 6.5's eoe.sw.gfx stands in for the eoe.sw32.gfx of 6.2, which
-            # il_eoe.sw.c++ on the same CDs still asks for.
-            for sub in self._subsystems.values():
-                for old in sub.replaces:
-                    if (old.subsystem_name == needs and old.min_ver <= prereq.max_ver
-                            and old.max_ver >= prereq.min_ver):
-                        return None
+            # il_eoe.sw.c++ on the same CDs still asks for.  The overlays'
+            # eoe.sw.base no longer names the eoe.sw.unix that the one of the
+            # foundation replaced, so the older versions count too.
+            if any(prereq.overlaps(old.min_ver, old.max_ver)
+                   for old in self._replaced.get(needs, ())):
+                return None
             return Conflict(
                 subsystem=sub_name,
                 kind='missing_prereq',
@@ -807,20 +771,10 @@ class Corpus:
         tc = hw.as_target_config()
         selected = self.selected_subsystems(hw)
 
-        # Build hw-exclusion cache by running parse_idb_hardware on each
-        # IDB text we collected during load_dir / load_tardist.
-        idb_hw_cache: dict = {}
-        seen_ids: set = set()
-        for idb_text in self._idb_texts.values():
-            tid = id(idb_text)
-            if tid in seen_ids:
-                continue
-            seen_ids.add(tid)
-            try:
-                hw_info = parse_idb_hardware(idb_text, tc)
-                idb_hw_cache.update(hw_info)
-            except Exception:
-                pass
+        # What each .idb holds for this hardware
+        hardware = {key: parse_idb_hardware(text, tc)
+                    for key, text in self._idb_texts.items()}
+        install_size = 0
 
         conflicts_list: list = []
 
@@ -828,7 +782,7 @@ class Corpus:
             sub = self._subsystems[sub_name]
 
             # ── 1. hw_excluded ────────────────────────────────────────────
-            hw_info = idb_hw_cache.get(sub_name)
+            hw_info = hardware.get(sub.idb_key, {}).get(sub_name)
             if hw_info and hw_info.get('fully_excluded', False):
                 conflicts_list.append(Conflict(
                     subsystem=sub_name,
@@ -838,6 +792,8 @@ class Corpus:
                     prereq=None,
                 ))
                 continue  # no point checking other conflicts
+            if hw_info:
+                install_size += hw_info['target_size']
 
             # ── 2. hw_restricted ─────────────────────────────────────────
             if sub.hw_expr:
@@ -861,7 +817,8 @@ class Corpus:
             conflicts_list += min(failed, key=len)
 
         keep_set = {c.subsystem for c in conflicts_list}
-        return SubsystemConflictReport(conflicts=conflicts_list, keep_set=keep_set)
+        return SubsystemConflictReport(conflicts=conflicts_list, keep_set=keep_set,
+                                       selected=len(selected), install_size=install_size)
 
 
 # ── CLI entrypoint ────────────────────────────────────────────────────────────

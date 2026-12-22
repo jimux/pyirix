@@ -737,35 +737,24 @@ def cmd_build(args):
 
     # Run inst conflict simulation (informational only)
     try:
-        from pyirix.dist.pkg_analyzer import InstSimulator
+        from pyirix.dist.parser import Corpus, HardwareConfig
+        from pyirix.dist.pkg_analyzer import print_simulation
         print("\nSimulating inst conflicts for target 'indy'...")
-        sim = InstSimulator("indy")
-        for cd_name, dist_dir in dist_dirs:
-            sim.load_dist(dist_dir)
-        result = sim.simulate()
-
-        print(f"  Products: {result.total_products}, "
-              f"Subsystems: {result.selected_subsystems} selected, "
-              f"{result.hw_excluded_subsystems} hw-excluded")
-        if result.install_size:
-            print(f"  Install size: ~{result.install_size / (1024*1024):.0f} MB")
-
-        if result.conflicts:
-            print(f"  Predicted conflicts: {len(result.conflicts)}")
-            by_type = {}
-            for c in result.conflicts:
-                by_type.setdefault(c.conflict_type, []).append(c)
-            for ctype, clist in sorted(by_type.items()):
-                print(f"    {ctype}: {len(clist)}")
-                for c in clist[:5]:
-                    print(f"      {c.detail}")
-                if len(clist) > 5:
-                    print(f"      ... and {len(clist) - 5} more")
-        else:
-            print("  No conflicts predicted.")
+        corpus = Corpus()
+        corpus.load_dirs([dist_dir for _name, dist_dir in dist_dirs])
+        report = corpus.conflicts(HardwareConfig.indy())
+        print_simulation(corpus, report)
+        for kind in ('hw_excluded', 'hw_restricted', 'missing_prereq', 'version_range'):
+            found = report.by_kind(kind)
+            if found:
+                print(f"    {kind}: {len(found)}")
+            for c in found[:5]:
+                print(f"      {c.detail}")
+            if len(found) > 5:
+                print(f"      ... and {len(found) - 5} more")
         print()
-    except (ImportError, Exception):
-        pass  # irix_pkg_analyzer not available or simulation failed
+    except Exception as exc:
+        print(f"  Not simulated: {type(exc).__name__}: {exc}\n")
 
     # Calculate image size: data + overhead
     # Add 20% overhead for filesystem structures

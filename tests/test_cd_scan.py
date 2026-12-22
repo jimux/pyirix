@@ -5,7 +5,8 @@ import pytest
 
 from pyirix.dist import pkg_analyzer
 from pyirix.dist.pkg_analyzer import (
-    CDInfo, EFSImageScanner, FamilyResolver, InstSimulator, PackageDatabase, ProductInfo)
+    CDInfo, EFSImageScanner, FamilyResolver, PackageDatabase, ProductInfo)
+from pyirix.dist.parser import Corpus, HardwareConfig
 from pyirix.efs.builder import mkfs_efs
 
 from test_spec_parser import make_spec
@@ -35,9 +36,9 @@ def test_a_cd_image_is_scanned(image):
 
 
 def test_a_cd_image_is_simulated(image):
-    simulator = InstSimulator('indy')
-    simulator.load_image(image)
-    assert simulator.simulate().total_subsystems == 2
+    corpus = Corpus()
+    assert corpus.load_image(image) == 2
+    assert corpus.conflicts(HardwareConfig.indy()).install_size == 20
 
 
 @pytest.mark.parametrize('order', [1, -1])

@@ -10,7 +10,7 @@ Tools for understanding and assembling IRIX install media: parse `.idb` manifest
 
 An IRIX product is described by a binary **spec file** (magic `pd001`) plus one or more **`.idb`** manifests and **`.sw`** archives. The spec file lists images (`sw`, `man`, …), subsystems (`base`, …), version comparators, prerequisites with version ranges, and hardware expressions. The `.idb` is a text manifest: one line per installed file with type, mode, owner, install path, archive path, subsystem, and key-value flags (`size(N)`, `off(N)`, `cmpsize(N)`, `symval(...)`). The `.sw` is a flat concatenation of per-file records, each LZW-compressed (`.Z`/`compress`, magic `\x1f\x9d`) or stored.
 
-Two parsers exist deliberately: `parser.parse_spec` follows the length-prefixed binary layout exactly (recovers prereqs **with version ranges**), while `analyzer.extract_deps_from_spec` / `pkg_analyzer.extract_subsystem_deps` are faster proximity heuristics that find dep expressions near subsystem names but don't decode version ranges. `Corpus.conflicts()` uses the precise parser; `InstSimulator` uses the heuristic.
+Two parsers exist deliberately: `parser.parse_spec` follows the length-prefixed binary layout exactly (recovers prereqs **with version ranges**), while `analyzer.extract_deps_from_spec` is a faster proximity heuristic that finds dep expressions near subsystem names but doesn't decode version ranges. `Corpus.conflicts()`, which `pkg_analyzer simulate` and `dist.combine` print, uses the precise parser.
 
 ## Module map
 
@@ -18,7 +18,7 @@ Two parsers exist deliberately: `parser.parse_spec` follows the length-prefixed 
 |--------|------|
 | `analyzer` | Filesystem scan of extracted CDs: catalog subsystems, text-scan deps, conflicts |
 | `parser` | High-fidelity binary spec parser; the `Corpus` index and conflict report |
-| `pkg_analyzer` | Big toolbox: `DepExprParser`, `InstSimulator`, `PackageDatabase` (SQLite), family/platform resolution, EFS image scanning |
+| `pkg_analyzer` | Big toolbox: `DepExprParser`, `PackageDatabase` (SQLite), family/platform resolution, EFS image scanning |
 | `pkg_selector` | Curses TUI for picking product families and resolving a minimal CD set |
 | `combine` | Build a combined EFS install image from multiple dist directories |
 | `idb` | Structured `.idb` parser → `IDB`/`IDBEntry` objects |
@@ -74,7 +74,7 @@ Conflicts come in four kinds: `hw_excluded` (every file filtered out by `mach()`
 
 ## Simulating an install and resolving families
 
-`InstSimulator` mirrors `inst`'s `keep * + install standard` selection (`.sw` always; `.sw32`/`.sw64` by mode) and reports the resulting conflicts. `FamilyResolver` works at a higher level: given product "families" (`base_os`, `desktop`, `c`, `c++`, `mipspro`, …) it expands implicit dependencies, queries the SQLite `PackageDatabase` for V-code-compatible images, and runs a greedy set-cover to pick the minimal set of CD images that supply them.
+`Corpus` mirrors `inst`'s `keep * + install standard` selection (`.sw` always; `.sw32`/`.sw64` by mode) and reports the resulting conflicts. `FamilyResolver` works at a higher level: given product "families" (`base_os`, `desktop`, `c`, `c++`, `mipspro`, …) it expands implicit dependencies, queries the SQLite `PackageDatabase` for V-code-compatible images, and runs a greedy set-cover to pick the minimal set of CD images that supply them.
 
 ```python
 from pyirix.dist.pkg_analyzer import PackageDatabase, FamilyResolver
