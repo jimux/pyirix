@@ -29,6 +29,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 # Import from pyirix submodules
 from pyirix.dist.analyzer import parse_idb_subsystems
+from pyirix.dist.idb import SUBSYS_RE
 from pyirix.dist.pkg_analyzer import (
     DepExprParser, TARGET_CONFIGS, TargetConfig,
     parse_idb_hardware,
@@ -64,9 +65,13 @@ class Subsystem:
     version: int        # ver1 from image record (opaque version comparator)
     file_count: int
     install_size: int
-    prereqs: list       # list[Prereq]
+    prereqs: list       # list[Prereq], of all groups
     hw_expr: str        # raw text dep expression for hw tests
     dist_source: str    # path of the dist dir/file it came from
+    # Alternatives: the subsystem can be installed if one group is satisfied.
+    prereq_groups: list = field(default_factory=list)   # list[list[Prereq]]
+    # Older subsystems (and versions of them) that this one takes the place of.
+    replaces: list = field(default_factory=list)        # list[Prereq]
 
 
 @dataclass
@@ -146,7 +151,6 @@ _SKIP_EXT = frozenset({
 
 # Subsystem name: product.type.component  (e.g. "eoe.sw.base", "c++_eoe.sw.lib")
 # The product name may contain '+' (e.g. "c++_eoe").
-_SUBSYS_RE = re.compile(r'^[a-zA-Z_][a-zA-Z0-9_+]*\.[a-z]+\.[a-zA-Z_][a-zA-Z0-9_]*$')
 
 # Text dep expression keywords that flag a hw-restriction expression
 _DEP_KEYWORDS = (b'&&', b'||', b'noship', b'CPUBOARD', b'DMODE',
@@ -249,8 +253,10 @@ def parse_spec(data: bytes, source: str = "") -> list:
         [2 bytes]   counter
         [2 bytes]   order
         [4 bytes]   ver1  — opaque version comparator used by inst
-        [4 bytes]   ver2
-        [4 bytes]   subsys_count  (if 0, read another int)
+        type > 7:   [4 bytes] 0, [2 bytes] nattr → nattr strings (hw attributes),
+                    [2 bytes] subsys_count
+        type 6, 7:  [4 bytes] subsys_count
+        type < 6:   [4 bytes], [4 bytes] subsys_count  (if 0, read another int)
 
         Per subsystem:
           [2 bytes]   m flags   (if 0, read another short)
@@ -259,12 +265,13 @@ def parse_spec(data: bytes, source: str = "") -> list:
           [str]       unknown str  (may be hw dep expression)
           [4 bytes]   unknown int
           [2 bytes]   nreplace → nreplace × (3 strings + 2 ints)
-          [2 bytes]   skip  (after replace block)
-          [2 bytes]   nprereq → nprereq × (3 strings + 2 ints)
-          [2 bytes]   trailing skip  (only if nprereq > 0)
-          if type > 7:
+          [2 bytes]   ngroups → ngroups × (count + count × (3 strings + 2 ints)),
+                      the prereqs: one group must be satisfied
+          [2 bytes]   0
+          if type > 5:
             [2 bytes] nincompat → nincompat × (3 strings + 2 ints)
-            [2 bytes] skip
+          if type > 7:
+            [2 bytes] 0
             [2 bytes] numstr → numstr strings
           if type > 8:
             [2 bytes] nupdates → nupdates × (3 strings + 2 ints)
@@ -273,6 +280,7 @@ def parse_spec(data: bytes, source: str = "") -> list:
         return []
 
     rdr = _SpecReader(data)
+    subsystems = []
     try:
         # Skip the fixed 20-byte header
         rdr.skip(20)
@@ -308,8 +316,6 @@ def parse_spec(data: bytes, source: str = "") -> list:
                 rdr.read_str()
             image_count = rdr.read_short()
 
-        subsystems = []
-
         for _img_idx in range(image_count):
             # k flags — if 0, read another short (eoe_6528m edge case)
             k = rdr.read_short()
@@ -327,12 +333,20 @@ def parse_spec(data: bytes, source: str = "") -> list:
             # Version integers — ver1 is the opaque version comparator used by
             # inst for prereq range checking. Higher = newer. Not a timestamp.
             ver1 = rdr.read_int()
-            _ver2 = rdr.read_int()
 
-            # Subsystem count — if 0, read another int
-            subsys_count = rdr.read_int()
-            if subsys_count == 0:
+            if spec_type > 7:
+                rdr.read_int()                      # 0 in all known files
+                for _ in range(rdr.read_short()):   # e.g. "mGFXBOARD=MGRAS"
+                    rdr.read_str()
+                subsys_count = rdr.read_short()
+            elif spec_type > 5:
                 subsys_count = rdr.read_int()
+            else:
+                rdr.read_int()
+                # Subsystem count — if 0, read another int
+                subsys_count = rdr.read_int()
+                if subsys_count == 0:
+                    subsys_count = rdr.read_int()
 
             for _sub_idx in range(subsys_count):
                 # m flags — if 0, read another short (same edge case as k)
@@ -354,22 +368,21 @@ def parse_spec(data: bytes, source: str = "") -> list:
 
                 # Replace entries — MUST be parsed before reading the skip short
                 nreplace = rdr.read_short()
-                _replace_entries = _parse_entry_list(rdr, nreplace)
-                # Skip short comes AFTER parsing replace entries
-                rdr.read_short()
+                replaces = _parse_entry_list(rdr, nreplace)
 
-                # Prereq entries
-                nprereq = rdr.read_short()
-                prereq_entries = _parse_entry_list(rdr, nprereq)
-                # Trailing skip only when nprereq > 0
-                if nprereq > 0:
-                    rdr.read_short()
+                # Prereq groups: one of them must be satisfied as a whole
+                groups = [_parse_entry_list(rdr, rdr.read_short())
+                          for _ in range(rdr.read_short())]
 
-                # type > 7: incompat block + numstr extra strings
+                rdr.read_short()                    # 0 in all known files
+
+                # type > 5: products that cannot be installed beside this one
+                if spec_type > 5:
+                    _incompat_entries = _parse_entry_list(rdr, rdr.read_short())
+
+                # type > 7: a short (0 in all known files), then strings
                 if spec_type > 7:
-                    nincompat = rdr.read_short()
-                    _incompat_entries = _parse_entry_list(rdr, nincompat)
-                    rdr.read_short()  # skip
+                    rdr.read_short()
                     numstr = rdr.read_short()
                     for _ in range(numstr):
                         rdr.read_str()
@@ -380,16 +393,7 @@ def parse_spec(data: bytes, source: str = "") -> list:
                     _parse_entry_list(rdr, nupdates)
 
                 # Build Prereq objects from parsed entries
-                prereqs = []
-                for s1, s2, s3, min_ver, max_ver in prereq_entries:
-                    if s1 and s2 and s3:
-                        prereqs.append(Prereq(
-                            product=s1,
-                            sub_type=s2,
-                            sub_name=s3,
-                            min_ver=min_ver,
-                            max_ver=max_ver,
-                        ))
+                prereq_groups = [[Prereq(*e) for e in g if all(e[:3])] for g in groups]
 
                 # hw_expr: check unknown_str for hardware dependency keywords
                 hw_expr = ""
@@ -416,17 +420,20 @@ def parse_spec(data: bytes, source: str = "") -> list:
                     version=ver1,
                     file_count=0,
                     install_size=0,
-                    prereqs=prereqs,
+                    prereqs=[p for g in prereq_groups for p in g],
                     hw_expr=hw_expr,
                     dist_source=source,
+                    prereq_groups=prereq_groups,
+                    replaces=[Prereq(*e) for e in replaces if all(e[:3])],
                 ))
 
         return subsystems
 
-    except (EOFError, struct.error):
-        # Return whatever subsystems were successfully parsed before the error.
-        # Some spec files (e.g. motif_eoe Foundation 1) have malformed records
-        # in the last subsystem; partial results are better than nothing.
+    except (EOFError, struct.error) as exc:
+        # Partial results are better than none, but not in silence: what is
+        # missing here is missing from the conflict forecast.
+        print(f"WARNING: spec {source or '?'}: only {len(subsystems)} subsystems "
+              f"read, then: {exc}", file=sys.stderr)
         return subsystems
 
 
@@ -450,14 +457,14 @@ def _parse_idb_text(idb_text: str) -> dict:
             continue
 
         # Try column 6 first, then scan remaining fields
-        if _SUBSYS_RE.match(parts[6]):
+        if SUBSYS_RE.match(parts[6]):
             package = parts[6]
             rest = ' '.join(parts[7:])
         else:
             package = None
             rest_start = 7
             for k in range(7, len(parts)):
-                if _SUBSYS_RE.match(parts[k]):
+                if SUBSYS_RE.match(parts[k]):
                     package = parts[k]
                     rest_start = k + 1
                     break
@@ -541,7 +548,9 @@ class Corpus:
                 continue
 
             stem = entry.name  # no extension for spec files
-            subs = parse_spec(data, source=source)
+            subs = parse_spec(data, source=str(entry))
+            for sub in subs:
+                sub.dist_source = source
             if subs:
                 # All subsystems in a spec share the same ver1; use the first
                 spec_by_stem[stem] = subs[0].version
@@ -746,19 +755,56 @@ class Corpus:
                 selected.add(name)
         return selected
 
+    def _prereq_conflict(self, sub_name: str, prereq: Prereq):
+        """The Conflict of one prereq with this corpus, or None."""
+        needs = prereq.subsystem_name
+        installed = self._subsystems.get(needs)
+        if installed is None:
+            # 6.5's eoe.sw.gfx stands in for the eoe.sw32.gfx of 6.2, which
+            # il_eoe.sw.c++ on the same CDs still asks for.
+            for sub in self._subsystems.values():
+                for old in sub.replaces:
+                    if (old.subsystem_name == needs and old.min_ver <= prereq.max_ver
+                            and old.max_ver >= prereq.min_ver):
+                        return None
+            return Conflict(
+                subsystem=sub_name,
+                kind='missing_prereq',
+                detail=(f"{sub_name} requires {needs} "
+                        f"[{prereq.min_ver}..{prereq.max_ver}] — not in corpus"),
+                prereq=prereq,
+            )
+        if not prereq.version_satisfied(installed.version):
+            return Conflict(
+                subsystem=sub_name,
+                kind='version_range',
+                detail=(f"{sub_name} requires {needs} version "
+                        f"[{prereq.min_ver}..{prereq.max_ver}], "
+                        f"have {installed.version}"),
+                prereq=prereq,
+            )
+        return None
+
+    class _AnyName:
+        """Holds every name: see hw_restricted in conflicts()."""
+        def __contains__(self, name):
+            return True
+
     def conflicts(self, hw: HardwareConfig) -> SubsystemConflictReport:
         """Compute all conflicts for the given hardware config.
 
         For each subsystem in selected_subsystems():
           1. hw_excluded  — IDB hw analysis shows zero target files
-          2. hw_restricted — hw_expr text expression fails for this hw
+          2. hw_restricted — a hardware test in hw_expr fails for this hw.
+             The names in it do not count: the expression told SGI's packaging
+             tool which build products go in (eoe.sw.gfx has "!noship &&
+             (gfx_eoe.sw.dso || ...)"), and those names never ship.
           3. missing_prereq — a binary prereq's subsystem not in corpus
           4. version_range — installed prereq version outside [min_ver, max_ver]
 
         Returns SubsystemConflictReport with all conflicts + the derived keep_set.
         """
         tc = hw.as_target_config()
-        all_sub_names = set(self._subsystems.keys())
         selected = self.selected_subsystems(hw)
 
         # Build hw-exclusion cache by running parse_idb_hardware on each
@@ -795,7 +841,7 @@ class Corpus:
 
             # ── 2. hw_restricted ─────────────────────────────────────────
             if sub.hw_expr:
-                parser = DepExprParser(all_sub_names, tc)
+                parser = DepExprParser(self._AnyName(), tc)
                 if not parser.evaluate(sub.hw_expr):
                     conflicts_list.append(Conflict(
                         subsystem=sub_name,
@@ -806,28 +852,13 @@ class Corpus:
                     continue
 
             # ── 3 & 4. Binary prereqs (V630/V650) ────────────────────────
-            for prereq in sub.prereqs:
-                prereq_sub = prereq.subsystem_name
-
-                if prereq_sub not in all_sub_names:
-                    conflicts_list.append(Conflict(
-                        subsystem=sub_name,
-                        kind='missing_prereq',
-                        detail=(f"{sub_name} requires {prereq_sub} "
-                                f"[{prereq.min_ver}..{prereq.max_ver}] — not in corpus"),
-                        prereq=prereq,
-                    ))
-                else:
-                    installed = self._subsystems[prereq_sub]
-                    if not prereq.version_satisfied(installed.version):
-                        conflicts_list.append(Conflict(
-                            subsystem=sub_name,
-                            kind='version_range',
-                            detail=(f"{sub_name} requires {prereq_sub} version "
-                                    f"[{prereq.min_ver}..{prereq.max_ver}], "
-                                    f"have {installed.version}"),
-                            prereq=prereq,
-                        ))
+            # One satisfied group is enough; else report the group that is
+            # nearest to it.
+            failed = []
+            for group in sub.prereq_groups or [sub.prereqs]:
+                failed.append([c for c in (self._prereq_conflict(sub_name, p)
+                                           for p in group) if c])
+            conflicts_list += min(failed, key=len)
 
         keep_set = {c.subsystem for c in conflicts_list}
         return SubsystemConflictReport(conflicts=conflicts_list, keep_set=keep_set)

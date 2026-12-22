@@ -36,6 +36,7 @@ EXTRACT_BASE = PROJECT_ROOT / "software_library" / "extraced_irix_cds"
 
 # Import functions from pyirix submodules
 from pyirix.dist.analyzer import parse_idb_subsystems, extract_deps_from_spec
+from pyirix.dist.idb import SUBSYS_PATTERN, SUBSYS_RE, parse_line
 
 
 # ── Data classes ──────────────────────────────────────────────────
@@ -299,8 +300,6 @@ class DepExprParser:
         literal: bare word (e.g., "noship")
     """
 
-    _SUBSYS_RE = re.compile(
-        r'^[a-zA-Z_][a-zA-Z0-9_+]*\.[a-z]+\.[a-zA-Z_][a-zA-Z0-9_]*$')
     _VAR_TEST_RE = re.compile(r'^[A-Z][A-Z0-9_]*[!=]+')
 
     def __init__(self, available_subsystems, target):
@@ -416,7 +415,7 @@ class DepExprParser:
         if self._VAR_TEST_RE.match(tok):
             return _eval_single_test(tok, self.target)
         # Subsystem reference: product.type.subsystem
-        if self._SUBSYS_RE.match(tok):
+        if SUBSYS_RE.match(tok):
             return tok in self.available
         # Special literal: "noship" is always False
         if tok.lower() == 'noship':
@@ -441,47 +440,21 @@ def parse_idb_hardware(idb_text, target):
         'target_files': 0, 'target_size': 0,
     })
 
-    mach_re = re.compile(r'mach\(([^)]*)\)')
-    size_re = re.compile(r'(?<![a-z])size\((\d+)\)')
+    mach_re = re.compile(r'(?<!\w)mach\(([^)]*)\)')
 
     for line in idb_text.split('\n'):
-        line = line.strip()
-        if not line:
+        entry = parse_line(line)
+        if entry is None or not entry.subsystem:
             continue
-        parts = line.split()
-        if len(parts) < 7:
-            continue
-        entry_type = parts[0]
-        if entry_type not in ('d', 'f', 'l', 'c', 'b', 'p'):
-            continue
-
-        subsystem = parts[-1]
-        # Validate subsystem name format
-        if '.' not in subsystem:
-            # Last field isn't a subsystem — try field 6 (0-indexed)
-            subsystem = parts[6]
-            if '.' not in subsystem:
-                continue
-
-        info = subsystems[subsystem]
+        info = subsystems[entry.subsystem]
         info['total_files'] += 1
+        info['total_size'] += entry.size
 
-        # Extract size
-        rest = ' '.join(parts[7:])
-        size_m = size_re.search(rest)
-        file_size = int(size_m.group(1)) if size_m else 0
-        info['total_size'] += file_size
-
-        # Check mach() restriction
-        mach_m = mach_re.search(rest)
-        if mach_m:
-            if eval_mach_expr(mach_m.group(1), target):
-                info['target_files'] += 1
-                info['target_size'] += file_size
-        else:
-            # No mach() restriction — file is for all platforms
+        # Without a mach() restriction the file is for all platforms
+        mach_m = mach_re.search(line)
+        if not mach_m or eval_mach_expr(mach_m.group(1), target):
             info['target_files'] += 1
-            info['target_size'] += file_size
+            info['target_size'] += entry.size
 
     # Determine fully_excluded
     result = {}
@@ -1356,8 +1329,7 @@ def _extract_deps_from_bytes(data: bytes) -> list:
     if len(current) >= 8:
         text_regions.append((start, ''.join(current)))
 
-    subsys_pattern = re.compile(
-        r'[a-zA-Z_][a-zA-Z0-9_]*\.[a-z]+\.[a-zA-Z_][a-zA-Z0-9_]*')
+    subsys_pattern = re.compile(SUBSYS_PATTERN)
     for offset, text in text_regions:
         matches = subsys_pattern.findall(text)
         if matches:
