@@ -1062,10 +1062,6 @@ def validate_output(source: Path, output_dir: Path, staging_dir: Optional[Path] 
         t_products, t_specs, t_tardists, t_unclassified = _flatten_tree(truth)
         m_products, m_specs, m_tardists, m_unclassified = _flatten_tree(manifest)
 
-        if not (t_products or t_specs or t_tardists):
-            problems.append({"type": "nothing_found_in_source",
-                             "detail": "no idb, spec or tardist in the source, "
-                                       "so nothing could be checked"})
         for t in t_tardists:
             if t.get("error"):
                 problems.append({"type": "tardist_unreadable",

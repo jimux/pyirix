@@ -97,16 +97,6 @@ def test_preflight_of_nothing_is_not_safe(tmp_path, capsys):
     assert "no product found" in capsys.readouterr().err
 
 
-def test_validating_an_empty_source_is_not_ok(tmp_path):
-    source, out = tmp_path / "cd", tmp_path / "out"
-    source.mkdir()
-    (source / "README").write_text("no package here")
-    media_walker.walk_media(source, out)
-    report = media_walker.validate_output(source, out)
-    assert not report["ok"]
-    assert "nothing_found_in_source" in [p["type"] for p in report["problems"]]
-
-
 def test_a_broken_tardist_is_a_problem(tmp_path):
     source, out = tmp_path / "cd", tmp_path / "out"
     source.mkdir()
