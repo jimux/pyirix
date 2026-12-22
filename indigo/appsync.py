@@ -166,6 +166,9 @@ def parse_desktop_file(path: str) -> DesktopApp | None:
 def scan_desktop_entries(dirs: list[str] | None = None) -> list[DesktopApp]:
     """Scan system + user application dirs; dedupe by id (user wins).
 
+    A user entry that is not to be shown (Hidden, NoDisplay) also hides the
+    system entry of the same id.
+
     Returns apps sorted by id so the whole pipeline is deterministic.
     """
     if dirs is None:
@@ -178,6 +181,7 @@ def scan_desktop_entries(dirs: list[str] | None = None) -> list[DesktopApp]:
         for entry in sorted(os.listdir(d)):
             if not entry.endswith(".desktop"):
                 continue
+            by_id.pop(sanitize_id(entry[:-len(".desktop")]), None)
             app = parse_desktop_file(os.path.join(d, entry))
             if app is not None:
                 by_id[app.app_id] = app
@@ -455,6 +459,32 @@ def _write_exec(path: str, text: str) -> None:
     os.chmod(path, 0o755)
 
 
+def _remove_own_entries(pages_root: str, bin_dir: str) -> None:
+    """Remove our launchers from every page, and nothing else: links to them, and
+    the copies that indigo-linux's appsync-overlay.sh puts in the links' place.
+
+    The pages of the Categories map are also IRIX's own, so what the import put
+    there has to stay; and an app may have left a page since the last run.
+    """
+    for page in os.listdir(pages_root):
+        pdir = os.path.join(pages_root, page)
+        if os.path.islink(pdir) or not os.path.isdir(pdir):
+            continue
+        for name in os.listdir(pdir):
+            link = os.path.join(pdir, name)
+            if os.path.islink(link):
+                target = os.path.normpath(os.path.join(pdir, os.readlink(link)))
+                ours = os.path.dirname(target) == os.path.normpath(bin_dir)
+            elif os.path.isfile(link):
+                with open(link, "rb") as f:
+                    ours = f.read(MARKER_OFFSET + len(MARKER_PREFIX)) \
+                        == (SHEBANG + MARKER_PREFIX).encode()
+            else:
+                ours = False
+            if ours:
+                os.unlink(link)
+
+
 def run_appsync(dest: str | None = None,
                 dirs: list[str] | None = None,
                 force: bool = False,
@@ -521,35 +551,22 @@ def run_appsync(dest: str | None = None,
 
     # 5. catalog page symlink trees (relative links to the launchers).
     pages: dict[str, list[str]] = {}
-    # Clean our own page dirs first (idempotent; leaves foreign pages alone).
-    for a in apps:
-        pages.setdefault(_page(a), [])
-    for page in list(pages):
-        pdir = os.path.join(pages_root, page)
-        if os.path.isdir(pdir):
-            for old in os.listdir(pdir):
-                op = os.path.join(pdir, old)
-                if os.path.islink(op):
-                    os.unlink(op)
-    seen: dict[str, set[str]] = {}
+    _remove_own_entries(pages_root, bin_dir)
     for a in apps:
         apage = _page(a)
+        pages.setdefault(apage, [])
         pdir = os.path.join(pages_root, apage)
         os.makedirs(pdir, exist_ok=True)
-        # Page entry name = the app's display Name, uniquified within a page.
+        # Page entry name = the app's display Name, uniquified within a page,
+        # where IRIX may have an entry of that name.
         base = re.sub(r"[/\x00]", "_", a.name).strip() or a.app_id
-        used = seen.setdefault(apage, set())
         name = base
         n = 2
-        while name in used:
+        while os.path.lexists(os.path.join(pdir, name)):
             name = f"{base} ({n})"
             n += 1
-        used.add(name)
-        link = os.path.join(pdir, name)
         target = os.path.relpath(os.path.join(bin_dir, a.app_id), pdir)
-        if os.path.islink(link) or os.path.exists(link):
-            os.unlink(link)
-        os.symlink(target, link)
+        os.symlink(target, os.path.join(pdir, name))
         pages[apage].append(name)
 
     # Record the content hash last (so a crash mid-run re-runs next time).
