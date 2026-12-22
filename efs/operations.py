@@ -648,6 +648,35 @@ def create_file(f, part_offset, sb, path, data, mode=0o100644, uid=0, gid=0):
     EFSPathError / EFSNoSpaceError.  On any exception the image is unchanged
     (see :mod:`pyirix.staged`).
     """
+    return _create(f, part_offset, sb, path, lambda ino, parent: data,
+                   mode, 1, uid, gid)[0]
+
+
+@_staged
+def mkdir(f, part_offset, sb, path, mode=0o755, uid=0, gid=0):
+    """Create an empty directory at `path`; returns its inode number.
+
+    The parent must exist.  It gets one more link, for the new '..'.  Raises
+    as create_file does, and leaves the image unchanged then.
+    """
+    ino, parent_ino = _create(
+        f, part_offset, sb, path,
+        lambda ino, parent: build_dir_blocks([(b'.', ino), (b'..', parent)]),
+        S_IFDIR | (mode & 0o7777), 2, uid, gid)
+    nlink = _reader_read_inode(f, part_offset, sb, parent_ino)['nlink'] + 1
+    if nlink > 0x7FFF:
+        raise EFSNoSpaceError(f"Too many directories beside {path}")
+    f.seek(part_offset + inode_to_bb(sb, parent_ino) * EFS_BLOCK_SIZE
+           + parent_ino % EFS_INOPBB * EFS_INODE_SIZE + 2)
+    f.write(struct.pack('>h', nlink))
+    return ino
+
+
+def _create(f, part_offset, sb, path, content, mode, nlink, uid, gid):
+    """Make an inode with content(inode number, parent's number) and its name.
+
+    Returns (inode number, parent's inode number).
+    """
     if resolve_path(f, part_offset, sb, path) is not None:
         raise EFSExistsError(f"Path already exists: {path}")
 
@@ -658,6 +687,8 @@ def create_file(f, part_offset, sb, path, data, mode=0o100644, uid=0, gid=0):
     except UnicodeEncodeError as exc:
         raise EFSPathError(f"name not representable in EFS: {basename!r}") from exc
 
+    new_ino = _alloc_inode(f, part_offset, sb)
+    data = content(new_ino, parent_ino)
     nblocks = (len(data) + EFS_BLOCK_SIZE - 1) // EFS_BLOCK_SIZE
     bitmap = _read_bitmap(f, part_offset, sb)
     raw_extents = _alloc_blocks(bitmap, sb, nblocks)
@@ -672,13 +703,11 @@ def create_file(f, part_offset, sb, path, data, mode=0o100644, uid=0, gid=0):
     # are taken and could hand out the same blocks twice.
     _write_bitmap(f, part_offset, sb, bitmap)
 
-    new_ino = _alloc_inode(f, part_offset, sb)
-
     _write_data_to_extents(f, part_offset, extents, data)
     _write_raw_blocks(f, part_offset, indirect_writes)
 
     now = int(time.time())
-    _write_inode_packed(f, part_offset, sb, new_ino, mode, 1, uid, gid,
+    _write_inode_packed(f, part_offset, sb, new_ino, mode, nlink, uid, gid,
                         len(data), now, numextents, ext_bytes)
 
     # Directory entry insertion may itself need more blocks; it reads
@@ -694,7 +723,7 @@ def create_file(f, part_offset, sb, path, data, mode=0o100644, uid=0, gid=0):
                                delta_tfree=-total_blocks_used,
                                delta_tinode=-1)
 
-    return new_ino
+    return new_ino, parent_ino
 
 
 @_staged
