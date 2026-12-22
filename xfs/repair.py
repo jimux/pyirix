@@ -21,7 +21,7 @@ from pyirix.xfs.superblock import read_superblock, write_superblock, sash_compat
 from pyirix.xfs.alloc import read_agf, write_agf, read_free_list, FreeSpace
 from pyirix.xfs.ialloc import read_agi, _load_inobt
 from pyirix.xfs.inode import read_inode, get_extents
-from pyirix.xfs.log import log_state
+from pyirix.xfs.log import XFSLogNotEmptyError, log_state, require_empty_log
 
 
 class Finding:
@@ -349,10 +349,15 @@ def repair_free_list(f, part_offset, dry_run=True):
     Its mkfs marked the empty list as first 0, last 0 (must be last 127).  IRIX
     then filled slots 1, 2, ... and slot 0 counts as the first block although
     nothing was ever written there.  Only exactly that state is changed.
+
+    Raises XFSLogNotEmptyError when the log holds changes: IRIX could replay the
+    old, wrong header over the repaired one.  Let IRIX mount the disk first.
     """
     sb = read_superblock(f, part_offset)
     if sb is None:
         return {'changed': False, 'reason': 'no readable superblock'}
+    if not dry_run:
+        require_empty_log(f, part_offset, sb)
     fixed, other = [], []
     for agno in range(sb['sb_agcount']):
         agf = read_agf(f, part_offset, sb, agno)
@@ -408,7 +413,8 @@ def find_secondary_superblock(f, part_offset, max_scan_bytes=64 * 1024 * 1024):
 def repair_version_bits(f, part_offset, dry_run=True):
     """If a v4 superblock has feature bits the PROM/SASH rejects, mask them.
 
-    Returns a dict describing the action (or no-op).
+    Returns a dict describing the action (or no-op).  Raises XFSLogNotEmptyError
+    when the log holds changes, because replaying them can undo the repair.
     """
     sb = read_superblock(f, part_offset)
     if sb is None:
@@ -421,6 +427,7 @@ def repair_version_bits(f, part_offset, dry_run=True):
         return {'changed': False, 'reason': f'version {ver:#x} already SASH-clean'}
     new = ver & XFS_SB_VERSION_OKSASHBITS
     if not dry_run:
+        require_empty_log(f, part_offset, sb)
         sb['sb_versionnum'] = new
         write_superblock(f, part_offset, sb)
     return {'changed': not dry_run, 'old': ver, 'new': new,
@@ -481,5 +488,9 @@ def repair_xfs(f, part_offset, dry_run=True):
     if 'sb_magic' in codes:
         actions.append(('recover_superblock', recover_superblock(f, part_offset, dry_run)))
     if 'sb_version' in codes:
-        actions.append(('repair_version_bits', repair_version_bits(f, part_offset, dry_run)))
+        try:
+            action = repair_version_bits(f, part_offset, dry_run)
+        except XFSLogNotEmptyError as exc:
+            action = {'changed': False, 'reason': f'not repaired: {exc}'}
+        actions.append(('repair_version_bits', action))
     return report, actions
