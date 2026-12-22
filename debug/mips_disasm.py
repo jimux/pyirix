@@ -48,6 +48,11 @@ class LuiTracker:
     shifted: int = 0
     lo: int = 0
     space: Optional[int] = None
+    low: int = 0        # what ori/addiu added to value << 16
+
+    @property
+    def number(self) -> int:
+        return (self.value << 16) + self.low
 
 
 class MipsDisassembler:
@@ -234,7 +239,7 @@ class MipsDisassembler:
                     # Check if we have a LUI value for this register
                     if rs in self.lui_values:
                         lui = self.lui_values[rs]
-                        full_addr = (lui.value << 16) + offset
+                        full_addr = lui.number + offset
                         if full_addr < 0:
                             full_addr += 0x100000000  # Handle sign extension
 
@@ -263,19 +268,21 @@ class MipsDisassembler:
                     if rs in self.lui_values:
                         lui = self.lui_values[rs]
                         if mnemonic == "ori":
-                            full_addr = (lui.value << 16) | (imm & 0xffff)
+                            full_addr = lui.number | (imm & 0xffff)
                         else:  # addiu
-                            full_addr = (lui.value << 16) + imm
+                            full_addr = lui.number + imm
                             if full_addr < 0:
                                 full_addr += 0x100000000
+
+                        # What follows uses the result, also in the same register
+                        if not lui.shifted:
+                            self.lui_values[rt] = LuiTracker(
+                                rt, full_addr >> 16, insn.address,
+                                low=full_addr & 0xffff)
 
                         annotation = format_annotation(full_addr, self.platform)
                         if annotation:
                             return f"; = 0x{full_addr:08x} {annotation}"
-
-                        # Update LUI tracking if result goes to different register
-                        if rt != rs:
-                            self.lui_values[rt] = LuiTracker(rt, full_addr >> 16, insn.address)
                 except ValueError:
                     pass
 

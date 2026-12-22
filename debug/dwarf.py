@@ -94,6 +94,7 @@ class DwarfParser:
         self.e = ">" if self.be else "<"
         self.info = s.get(".debug_info", b"")
         self.abbrev = s.get(".debug_abbrev", b"")
+        self.strings = s.get(".debug_str", b"")
         self.dies = {}       # global .debug_info offset -> die dict
         self._parse()
 
@@ -149,8 +150,12 @@ class DwarfParser:
             return self._u(1, p)
         if fm == 0x0d:  # sdata
             return sleb(info, p)
-        if fm == 0x0e:  # strp (we don't keep .debug_str; return offset)
-            v, p = self._u(4, p); return ("strp", v), p
+        if fm == 0x0e:  # strp
+            v, p = self._u(4, p)
+            en = self.strings.find(b"\0", v)
+            if en < 0:              # no .debug_str in this file
+                return ("strp", v), p
+            return self.strings[v:en].decode("latin1"), p
         if fm == 0x0f:  # udata
             return uleb(info, p)
         if fm == 0x10:  # ref_addr (global)
@@ -204,7 +209,7 @@ class DwarfParser:
                 tag, hc, attrs = tbl[code]
                 die = {"off": die_off, "tag": tag, "tag_name": DW_TAG.get(tag, "t%#x" % tag),
                        "attrs": {}, "children": [], "parent": stack[-1] if stack else None,
-                       "cu": cu_start}
+                       "cu": cu_start, "addr_size": addr_size}
                 for at, fm in attrs:
                     val, p = self._read_form(fm, p, cu_start, addr_size)
                     die["attrs"][at] = val
@@ -353,7 +358,8 @@ class DwarfParser:
             loc = die["attrs"].get(0x02)
             addr = None
             if isinstance(loc, bytes) and loc and loc[0] == 0x03:   # DW_OP_addr
-                addr = struct.unpack(self.e + "I", loc[1:5])[0]
+                n = die["addr_size"]
+                addr = int.from_bytes(loc[1:1 + n], "big" if self.be else "little")
             out.append({"name": die["attrs"][AT_name], "addr": addr,
                         "type": self.type_name(die["attrs"].get(AT_type)),
                         "linkage": die["attrs"].get(AT_MIPS_linkage_name),

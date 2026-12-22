@@ -154,7 +154,7 @@ class _Image:
         self.abi = "n32" if flags & 0x20 else "o32"
         dyn = self.elf.get_section_by_name(".dynamic")
         if dyn is None:
-            raise SdbLayoutError("%s has no .dynamic section" % name)
+            raise SdbLayoutError("%s has no .dynamic section" % self.name)
         self.local_gotno = None
         self.gotsym = None
         for tag in dyn.iter_tags():
@@ -163,11 +163,11 @@ class _Image:
             elif tag.entry.d_tag == "DT_MIPS_GOTSYM":
                 self.gotsym = int(tag.entry.d_val)
         if self.local_gotno is None or self.gotsym is None:
-            raise SdbLayoutError("%s has no MIPS GOT tags" % name)
+            raise SdbLayoutError("%s has no MIPS GOT tags" % self.name)
         got = self.elf.get_section_by_name(".got")
         dsym = self.elf.get_section_by_name(".dynsym")
         if got is None or dsym is None:
-            raise SdbLayoutError("%s has no .got/.dynsym" % name)
+            raise SdbLayoutError("%s has no .got/.dynsym" % self.name)
         text = self.elf.get_section_by_name(".text")
         self.text_lo = int(text["sh_addr"])
         self.text_hi = self.text_lo + int(text["sh_size"])
