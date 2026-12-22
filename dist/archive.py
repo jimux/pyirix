@@ -23,6 +23,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 from pyirix.dist.idb import IDB, IDBEntry, parse_idb
@@ -54,6 +55,35 @@ def _decompress_lzw(data: bytes) -> bytes:
         raise RuntimeError(f"LZW decompression failed: {e}")
 
 
+def bsd_sum(data: bytes) -> int:
+    """The checksum of an idb's ``sum(...)``: that of ``sum -r``."""
+    if len(data) > 4096:
+        try:
+            return int(subprocess.run(["sum", "-r"], input=data, check=True,
+                                      capture_output=True).stdout.split()[0])
+        except (OSError, subprocess.CalledProcessError):
+            pass
+    s = 0
+    for b in data:
+        s = ((s >> 1) + ((s & 1) << 15) + b) & 0xFFFF
+    return s
+
+
+def content_fault(entry: IDBEntry, data: bytes) -> str | None:
+    """Why *data* is not the file that the idb describes; None if it is."""
+    if len(data) != entry.size:
+        return f"{len(data)} bytes instead of {entry.size}"
+    if entry.sum and entry.size:          # 0: the idb gives none
+        have = bsd_sum(data)
+        if have != entry.sum:
+            return f"checksum {have} instead of {entry.sum}"
+    return None
+
+
+class ArchiveError(ValueError):
+    """An archive does not hold the files that its idb describes."""
+
+
 def extract_one(sw_bytes: bytes, entry: IDBEntry) -> bytes:
     """Extract a single file's content from the .sw archive buffer."""
     if not entry.is_file:
@@ -63,16 +93,26 @@ def extract_one(sw_bytes: bytes, entry: IDBEntry) -> bytes:
 
     # Parse the per-record path-length header
     p = entry.offset
-    if p + 2 > len(sw_bytes):
+    if p < 0 or p + 2 > len(sw_bytes):
         return b""
     pathlen = int.from_bytes(sw_bytes[p:p+2], "big")
     payload_start = p + 2 + pathlen
     cmpsize = entry.cmpsize or entry.size
     payload = sw_bytes[payload_start:payload_start + cmpsize]
 
-    # Uncompressed if cmpsize is 0 OR equal to size
-    if entry.cmpsize == 0 or entry.cmpsize == entry.size:
+    if entry.cmpsize == 0:
         return payload[:entry.size]
+    if entry.cmpsize == entry.size:
+        # Stored, as a rule.  But a file whose compressed form has just the
+        # same length is stored compressed.
+        if payload[:2] == b"\x1f\x9d" and content_fault(entry, payload):
+            try:
+                data = _decompress_lzw(payload)
+            except RuntimeError:
+                return payload
+            if content_fault(entry, data) is None:
+                return data
+        return payload
 
     # Otherwise LZW-compressed
     if len(payload) >= 2 and payload[:2] == b"\x1f\x9d":
@@ -105,18 +145,31 @@ def extract_many(sw_path: str | Path, idb: IDB,
 def extract_to_dir(sw_path: str | Path, idb: IDB, output_dir: str | Path,
                    filter_subsystem: str | None = None) -> int:
     """Extract files to a host directory, preserving install_path structure
-    (rooted at output_dir). Returns count of files written."""
+    (rooted at output_dir). Returns count of files written.
+
+    Raises ArchiveError if a file is not what the idb describes; the others are
+    written all the same."""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     files = extract_many(sw_path, idb, filter_subsystem=filter_subsystem)
+    entries = {e.install_path: e for e in idb.entries if e.is_file and
+               (not filter_subsystem or e.subsystem == filter_subsystem)}
     written = 0
+    wrong = []
     for install_path, content in files.items():
+        why = content_fault(entries[install_path], content)
+        if why:
+            wrong.append(f"{install_path}: {why}")
+            continue
         # install_path starts with "/" — strip to make relative.
         rel = install_path.lstrip("/")
         with open(new_file_path(output_dir, rel), "wb") as g:
             g.write(content)
         written += 1
+    if wrong:
+        raise ArchiveError(f"{sw_path}: {len(wrong)} files are wrong and were not "
+                           f"written, {written} were: " + "; ".join(wrong[:5]))
     return written
 
 
@@ -196,11 +249,14 @@ def _walk_offsets(sw_bytes: bytes, entries: list) -> dict | None:
     on the Impact 6.2 demo disc — 3651 stream records vs 3647 idb file entries —
     where cumulative counting misaligns every offset).
 
-    Returns {install_path_without_leading_slash: offset} covering every stream
-    record, or None if the stream can't be matched to `entries` (caller then
+    Returns {install_path_without_leading_slash: [offset, ...]} covering every
+    stream record, or None if the stream can't be matched to `entries` (caller then
     falls back to the cumulative estimate).
     """
-    meta = {e.install_path.lstrip("/"): (e.size, e.cmpsize) for e in entries}
+    meta: dict = {}
+    for e in entries:
+        meta.setdefault(e.install_path.lstrip("/"), []).append(
+            _entry_payload_len(e.size, e.cmpsize))
     if not meta:
         return None
     n = len(sw_bytes)
@@ -221,6 +277,13 @@ def _walk_offsets(sw_bytes: bytes, entries: list) -> dict | None:
                 break
     if start is None:
         return None
+
+    def record_at(pos):
+        """Does a record that we know start here, or does the archive end?"""
+        pl = int.from_bytes(sw_bytes[pos:pos + 2], "big")
+        return pos >= n or pl == 0 or \
+            sw_bytes[pos + 2:pos + 2 + pl].decode("latin-1") in meta
+
     out: dict = {}
     off = start
     while off + 2 <= n:
@@ -228,17 +291,32 @@ def _walk_offsets(sw_bytes: bytes, entries: list) -> dict | None:
         if pl == 0 or pl > 1024 or off + 2 + pl > n:
             break
         path = sw_bytes[off + 2:off + 2 + pl].decode("latin-1")
-        m = meta.get(path)
-        if m is None:
+        if path not in meta:
             # desync — a record whose path we can't size; bail to the fallback
             return None
-        out[path] = off
-        off += 2 + pl + _entry_payload_len(*m)
+        out.setdefault(path, []).append(off)
+        # Files of one path can have several lengths, one per machine type.
+        # The right one leads to the next record; the idb's order decides a tie.
+        lengths = meta[path]
+        k = len(out[path]) - 1
+        ends = [off + 2 + pl + x for x in lengths[k:k + 1] + lengths[::-1]]
+        off = next((x for x in ends if record_at(x)), ends[0])
     # Require near-complete coverage (a truncated/odd walk shouldn't win over the
     # cumulative estimate).
-    if len(out) < len(meta) * 0.9:
+    # Entries without contents may have no record.
+    filled = [path for path, lengths in meta.items() if any(lengths)]
+    if sum(path in out for path in filled) < len(filled) * 0.9:
         return None
     return out
+
+
+def _pick_offset(sw_bytes: bytes, entry: IDBEntry, offsets: list) -> int:
+    """The record of *entry* among the records of its path; -1 if there is none."""
+    if len(offsets) > 1:
+        for off in offsets:
+            if content_fault(entry, extract_one(sw_bytes, replace(entry, offset=off))) is None:
+                return off
+    return offsets[-1] if offsets else -1
 
 
 def _reconstruct_offsets(sw_bytes: bytes, entries: list, default_header: int = 13):
@@ -257,8 +335,7 @@ def _reconstruct_offsets(sw_bytes: bytes, entries: list, default_header: int = 1
     if walk is not None:
         for e in entries:
             key = e.install_path.lstrip("/")
-            if key in walk:
-                e.offset = walk[key]
+            e.offset = _pick_offset(sw_bytes, e, walk.get(key, []))
         return
     first = entries[0].install_path.lstrip("/").encode("latin-1", "replace")
     idx = sw_bytes.find(first, 0, 1024)
@@ -278,7 +355,9 @@ def extract_product(install_dir: str | Path, product: str, output_dir: str | Pat
     `install_dir` holds `<product>.idb` plus the `<product>.sw*` archives (the
     layout inside an SGI inst CD's `install/` or `dist/` directory). Files,
     symlinks and directories are materialized under `output_dir` at their
-    install_path. Returns `{files, links, dirs, archives, missing_archives}`.
+    install_path. Returns `{files, links, dirs, archives, missing_archives, wrong}`.
+    `wrong` lists the files whose length or checksum is not that of the idb (a
+    damaged archive); they are not written.
 
     `output_dir` is wiped and recreated first, so a re-run always reflects
     exactly what the CURRENT code produces -- never a blend with a stale
@@ -346,6 +425,7 @@ def extract_product(install_dir: str | Path, product: str, output_dir: str | Pat
     files = 0
     archives_used = []
     missing = []
+    wrong = []
     for archive, entries in by_archive.items():
         if archive.endswith(".man") and not include_man:
             continue
@@ -383,6 +463,10 @@ def extract_product(install_dir: str | Path, product: str, output_dir: str | Pat
                 # dst.parent.mkdir(parents=True) if there isn't.
                 continue
             content = extract_one(sw_bytes, e)
+            why = content_fault(e, content)
+            if why:
+                wrong.append({"install_path": e.install_path, "archive": archive, "why": why})
+                continue
             try:
                 dst = host_path(output_dir, rel)
                 if dst.is_symlink():
@@ -408,7 +492,7 @@ def extract_product(install_dir: str | Path, product: str, output_dir: str | Pat
     return {
         "files": files, "links": links, "dirs": dirs,
         "archives": sorted(archives_used), "missing_archives": sorted(missing),
-        "product": product,
+        "product": product, "wrong": wrong,
     }
 
 
@@ -441,6 +525,13 @@ def build_tar(sw_path: str | Path, idb: IDB, out_path: str | Path,
     n_files = n_links = 0
     seen_dirs: set[str] = set()
     mode = "w:gz" if gzip else "w"
+
+    # First look at all files: a tar with a wrong one must not come into being.
+    wrong = [f"{e.install_path}: {why}" for e in idb.entries
+             if e.type == "f" and (keep is None or e.subsystem in keep)
+             and (why := content_fault(e, extract_one(sw_bytes, e)))]
+    if wrong:
+        raise ArchiveError(f"{sw_path}: {len(wrong)} files are wrong: " + "; ".join(wrong[:5]))
 
     with tarfile.open(out_path, mode, format=tarfile.GNU_FORMAT) as tf:
         def ensure_dirs(install_path: str):

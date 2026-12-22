@@ -43,6 +43,7 @@ from pyirix.indigo.sources import Source, open_source, file_sha256
 
 from pyirix.dist.idb import parse_idb_bytes
 from pyirix.dist.archive import (
+    ArchiveError, content_fault,
     extract_one, archive_of_entry, _reconstruct_offsets,
 )
 
@@ -242,6 +243,9 @@ def _import_dist(provider: FileProvider, products: list, dest_root: str,
             for me, e in items:
                 try:
                     data = extract_one(sw_bytes, e)
+                    why = content_fault(e, data)
+                    if why:
+                        raise ArchiveError(why)      # counted below
                     _write_file(dest_root, e.install_path, data,
                                 file_map, source_id)
                     st.files += 1
