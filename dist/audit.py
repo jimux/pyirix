@@ -10,7 +10,11 @@ For each product registered in /var/inst:
   - For every `f` (regular file) entry in that .idb, check whether the
     file is present on the installed disk at its install_path AND has
     the expected size.
-  - Report deltas: missing, wrong size, mode mismatch.
+  - Report deltas: missing, wrong size, not a regular file.
+
+Exit status: 0 every audited product is complete, 1 something is missing or
+different, 2 nothing could be audited or a product named with --product has no
+.idb in the dist image. Installed products without an .idb there are listed.
 
 Catches the "registered but didn't extract" pattern: package metadata
 is in /var/inst (so inst won't reinstall it) but the actual files
@@ -83,6 +87,8 @@ class AuditReport:
     disk: str
     dist_image: str
     products: list[ProductAudit] = field(default_factory=list)
+    #: installed (or asked for), but the dist image has no .idb for them
+    not_audited: list[str] = field(default_factory=list)
 
     def summary(self) -> str:
         total = len(self.products)
@@ -91,7 +97,8 @@ class AuditReport:
                       and p.present_files > 0)
         empty = sum(1 for p in self.products if p.present_files == 0)
         return (f"audit: {total} products — {complete} complete, "
-                f"{partial} partial, {empty} empty")
+                f"{partial} partial, {empty} empty; "
+                f"{len(self.not_audited)} without an .idb, not audited")
 
 
 # ── Disk inspection ─────────────────────────────────────────────────────
@@ -305,6 +312,7 @@ def audit_disk(disk_path: str, dist_image: str,
         if a is None:
             # No .idb found for this product in the dist image — skip
             # (could mean it's a different dist or third-party package).
+            report.not_audited.append(p)
             continue
         report.products.append(a)
     return report
@@ -340,6 +348,7 @@ def _main(argv: list[str] | None = None) -> int:
             "disk": report.disk,
             "dist_image": report.dist_image,
             "summary": report.summary(),
+            "not_audited": report.not_audited,
             "products": [
                 {
                     "product": a.product,
@@ -380,6 +389,12 @@ def _main(argv: list[str] | None = None) -> int:
               f"{a.coverage_pct:>5.1f}%  {status}")
     print("-" * 80)
     print(report.summary())
+    if report.not_audited:
+        print("not audited: " + ", ".join(report.not_audited))
+    if not report.products or (products and report.not_audited):
+        print("error: not everything that was asked for could be audited",
+              file=sys.stderr)
+        return 2
 
     # Non-zero exit if any product is partial/empty
     bad = sum(1 for a in report.products if not a.is_complete)
