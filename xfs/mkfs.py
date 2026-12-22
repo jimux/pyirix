@@ -125,6 +125,11 @@ def make_xfs_image(size_mb=16, blocksize=4096, agcount=1, versionnum=0x0004,
     if versionnum & 0x2000:
         raise ValueError("DIRV2 bit set — this builder makes V1 directories only")
 
+    if blocksize not in (2048, 4096, 8192, 16384):
+        # smaller: the four header sectors do not fit in block 0;
+        # larger: a block holds more than one chunk of inodes
+        raise ValueError(f"block size {blocksize}: this builder makes 2048 to 16384 only")
+
     inodesize = 256
     inopblock = blocksize // inodesize
     blocklog = _ilog2_ceil(blocksize)
