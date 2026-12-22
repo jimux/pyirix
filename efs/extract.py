@@ -3,7 +3,10 @@
 
 Handles EFS disk images, tar.gz archives, and nested tar archives.
 Each CD gets its own directory with dist/ preserved as a subdirectory
-for use by dist_analyzer.py.
+for use by dist_analyzer.py. It is filled as NAME.part and gets its name only
+when the whole CD is there, so what stopped half way is done again.
+
+The library is found by pyirix.library (QEMU_SGI_SOFTWARE_LIBRARY names it).
 
 Usage:
     python3 -m pyirix.efs.extract              # Extract all CDs
@@ -14,18 +17,18 @@ Usage:
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
-
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 from pyirix.efs.reader import (
     find_efs_partition, read_superblock, read_inode, read_dir_entries,
     extract_recursive, EFS_ROOT_INODE, S_IFMT, S_IFDIR,
 )
+from pyirix.library import software_library
 
-SOFTWARE_LIB = PROJECT_ROOT / "software_library"
+SOFTWARE_LIB = software_library()
 EXTRACT_BASE = SOFTWARE_LIB / "extraced_irix_cds"
 
 # ── CD Manifest ──────────────────────────────────────────────────────
@@ -290,19 +293,28 @@ def extract_entry(entry, force=False):
         print(f"  SKIP: Already extracted ({dist_files} files in dist/)")
         return True
 
+    part_dir = target_dir.with_name(target_dir.name + ".part")
+    if part_dir.exists():
+        shutil.rmtree(part_dir)
     fmt = entry["format"]
     if fmt == "efs":
-        return extract_efs(source_path, target_dir)
+        done = extract_efs(source_path, part_dir)
     elif fmt == "efs_install":
-        return extract_efs_install_as_dist(source_path, target_dir)
+        done = extract_efs_install_as_dist(source_path, part_dir)
     elif fmt == "tar.gz":
-        return extract_tar_gz(source_path, target_dir)
+        done = extract_tar_gz(source_path, part_dir)
     elif fmt == "tar_nested":
-        strip = entry.get("strip", 1)
-        return extract_tar_nested(source_path, target_dir, strip)
+        done = extract_tar_nested(source_path, part_dir, entry.get("strip", 1))
     else:
         print(f"  ERROR: Unknown format '{fmt}'")
         return False
+    if not done:
+        print(f"  NOT COMPLETE: what was extracted is in {part_dir}")
+        return False
+    if target_dir.exists():
+        shutil.rmtree(target_dir)
+    part_dir.rename(target_dir)
+    return True
 
 
 def cmd_check():
@@ -369,14 +381,13 @@ def main():
         if only_nums and entry["num"] not in only_nums:
             continue
 
-        result = extract_entry(entry, force=args.force)
-        if result is True:
-            if not args.force and is_extracted(EXTRACT_BASE / entry["target"]):
-                skipped += 1
-            else:
-                success += 1
-        elif result is False:
+        done = not args.force and is_extracted(EXTRACT_BASE / entry["target"])
+        if not extract_entry(entry, force=args.force):
             failed += 1
+        elif done:
+            skipped += 1
+        else:
+            success += 1
 
     print(f"\n{'='*60}")
     print(f"Done: {success} extracted, {skipped} skipped, {failed} failed")

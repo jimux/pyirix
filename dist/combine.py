@@ -38,9 +38,11 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-EXTRACT_BASE = PROJECT_ROOT / "software_library" / "extraced_irix_cds"
-OUTPUT_IMAGE = PROJECT_ROOT / "software_library" / "irix65_combined_dist.img"
+from pyirix.library import software_library
+
+SOFTWARE_LIB = software_library()
+EXTRACT_BASE = SOFTWARE_LIB / "extraced_irix_cds"
+OUTPUT_IMAGE = SOFTWARE_LIB / "irix65_combined_dist.img"
 
 # Explicit list of IRIX 6.5.22 CDs — all sources for a maximalist install.
 # Per-CD layout: each CD gets its own subdirectory on the EFS image so inst
@@ -74,9 +76,9 @@ CONFIGS = {
         # inst opens each subdirectory as a separate distribution and resolves
         # base+overlay dependencies automatically — no dedup, no conflicts.
         "cds": IRIX65_CDS,
-        "output": str(PROJECT_ROOT / "software_library" / COMBO_DIR
+        "output": str(SOFTWARE_LIB / COMBO_DIR
                        / "IRIX_6.5.22_combined_dist.img"),
-        "extract_base": PROJECT_ROOT / "software_library" / "extraced_irix_cds",
+        "extract_base": SOFTWARE_LIB / "extraced_irix_cds",
         "dist_subdir": "auto",
         "per_cd_layout": True,
         # ONC3/NFS CD has version-specific dist dirs (dist6.3, dist6.4, dist6.5)
@@ -92,9 +94,9 @@ CONFIGS = {
             "6.5.5_overlays-2_812-0819-005",
             "6.5.5_applications_812-0877-004",
         ],
-        "output": str(PROJECT_ROOT / "software_library" / COMBO_DIR
+        "output": str(SOFTWARE_LIB / COMBO_DIR
                        / "IRIX_6.5.5_Foundation_and_Overlays_combined_dist.img"),
-        "extract_base": PROJECT_ROOT / "software_library" / "extraced_irix_cds",
+        "extract_base": SOFTWARE_LIB / "extraced_irix_cds",
         "dist_subdir": "auto",  # Auto-detect: use dist/ if it exists, else flat
     },
     "mipspro": {
@@ -113,9 +115,9 @@ CONFIGS = {
             "6.5.5_overlays-2_812-0819-005",
             "6.5.5_applications_812-0877-004",
         ],
-        "output": str(PROJECT_ROOT / "software_library" / COMBO_DIR
+        "output": str(SOFTWARE_LIB / COMBO_DIR
                        / "MIPSpro_7.4_and_Development_Libraries_combined_dist.img"),
-        "extract_base": PROJECT_ROOT / "software_library" / "extraced_irix_cds",
+        "extract_base": SOFTWARE_LIB / "extraced_irix_cds",
         "dist_subdir": "auto",
         "per_cd_layout": True,  # Each CD gets its own subdirectory (no dedup)
     },
@@ -131,9 +133,9 @@ CONFIGS = {
             "alldev/prodev",
             "6.5.5_overlays-2_812-0819-005",
         ],
-        "output": str(PROJECT_ROOT / "software_library" / COMBO_DIR
+        "output": str(SOFTWARE_LIB / COMBO_DIR
                        / "devtools_for_655_with_base.img"),
-        "extract_base": PROJECT_ROOT / "software_library" / "extraced_irix_cds",
+        "extract_base": SOFTWARE_LIB / "extraced_irix_cds",
         "dist_subdir": "auto",
         "per_cd_layout": True,
     },
@@ -146,9 +148,9 @@ CONFIGS = {
             "6.5.5_applications_812-0877-004",
             "6.5.5_overlays-2_812-0819-005",
         ],
-        "output": str(PROJECT_ROOT / "software_library" / COMBO_DIR
+        "output": str(SOFTWARE_LIB / COMBO_DIR
                        / "irix655_applications.img"),
-        "extract_base": PROJECT_ROOT / "software_library" / "extraced_irix_cds",
+        "extract_base": SOFTWARE_LIB / "extraced_irix_cds",
         "dist_subdir": "auto",
         "per_cd_layout": True,
     },
@@ -187,7 +189,7 @@ def discover_config_from_catalog(version, categories=None):
     # For each discovered image, check if there's an extracted CD directory
     # in extraced_irix_cds/. We can't use raw .img files directly in
     # combine_dist — it needs extracted dist/ directories.
-    extract_base = PROJECT_ROOT / "software_library" / "extraced_irix_cds"
+    extract_base = SOFTWARE_LIB / "extraced_irix_cds"
     if not extract_base.exists():
         return None
 
@@ -200,7 +202,7 @@ def discover_config_from_catalog(version, categories=None):
 
     safe_ver = version.replace(".", "_")
     output_name = f"IRIX_{safe_ver}_discovered_combined_dist.img"
-    output_path = str(PROJECT_ROOT / "software_library" / COMBO_DIR / output_name)
+    output_path = str(SOFTWARE_LIB / COMBO_DIR / output_name)
 
     return {
         "cds": cd_names,
