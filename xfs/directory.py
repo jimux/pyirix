@@ -101,8 +101,9 @@ def _read_dir_sf_v2(data, ftype=False):
 
     Dir2 shortform (xfs_dir2_sf_t):
       Header: count(1) + i8count(1) + parent(4 or 8)
-        - If i8count == 0: parent is 4 bytes (all inos fit in 32-bit)
-        - If i8count != 0: parent is 8 bytes, i8count is the real entry count
+        - count: all entries
+        - i8count: how many inode numbers, the parent's included, need more than
+          32 bits. If it is not 0, every number here takes 8 bytes.
       Entry: namelen(1) + offset(2) + name[namelen] [+ ftype(1)] + ino(4 or 8)
       '.' and '..' are NOT stored as entries (implicit).
     """
@@ -115,10 +116,8 @@ def _read_dir_sf_v2(data, ftype=False):
 
     if use_8byte:
         hdr_size = XFS_DIR2_SF_HDR_SIZE_8
-        real_count = i8count
     else:
         hdr_size = XFS_DIR2_SF_HDR_SIZE_4
-        real_count = count
 
     if len(data) < hdr_size:
         return []
@@ -128,7 +127,7 @@ def _read_dir_sf_v2(data, ftype=False):
     offset = hdr_size
     entries = []
 
-    for _ in range(real_count):
+    for _ in range(count):
         if offset + 3 > len(data):
             break
         namelen = data[offset]
@@ -394,7 +393,7 @@ def _init_dir_sf_v2(inode, sb, parent_ino):
         header = struct.pack('>BBi', 0, 0, 0)[:2] + struct.pack('>I', parent_ino)
         hdr_size = XFS_DIR2_SF_HDR_SIZE_4
     else:
-        header = struct.pack('>BB', 0, 0) + struct.pack('>Q', parent_ino)
+        header = struct.pack('>BB', 0, 1) + struct.pack('>Q', parent_ino)
         hdr_size = XFS_DIR2_SF_HDR_SIZE_8
     set_data_fork(inode, sb, header)
     inode['di_format'] = XFS_DINODE_FMT_LOCAL
@@ -447,8 +446,7 @@ def _add_entry_sf_v2(inode, sb, name, child_ino):
         return False  # won't fit
 
     # Compute next virtual data-block offset
-    next_offset = _sf_v2_next_offset(data, i8count if use_8byte else count,
-                                     use_8byte, ftype_on)
+    next_offset = _sf_v2_next_offset(data, count, use_8byte, ftype_on)
 
     # Append entry at end of current data
     off = fork_offset + old_size
@@ -467,12 +465,8 @@ def _add_entry_sf_v2(inode, sb, name, child_ino):
         struct.pack_into('>I', raw, ino_off, child_ino)
 
     # Update counts in header
-    if use_8byte:
-        raw[fork_offset + 1] = i8count + 1  # i8count
-        raw[fork_offset] = 0                 # count stays 0 when using i8count
-    else:
-        raw[fork_offset] = count + 1
-        raw[fork_offset + 1] = 0
+    raw[fork_offset] = count + 1
+    raw[fork_offset + 1] = i8count + (child_ino > XFS_DIR2_MAX_SHORT_INUM)
 
     inode['_raw'] = bytes(raw)
     inode['di_size'] = new_size
@@ -565,8 +559,8 @@ def _add_entry_sf_v2_upgrade_ino(inode, sb, name_bytes, child_ino):
 
     # Build new data
     new_data = bytearray(new_size)
-    new_data[0] = 0        # count = 0 when using i8count
-    new_data[1] = new_count  # i8count
+    new_data[0] = new_count
+    new_data[1] = 1          # i8count: only the new entry needs 8 bytes
     struct.pack_into('>Q', new_data, 2, parent_ino)
 
     off = new_hdr_size
@@ -597,6 +591,17 @@ def _add_entry_sf_v2_upgrade_ino(inode, sb, name_bytes, child_ino):
     return True
 
 
+def _sf_v2_to_4byte(data, ftype_size):
+    """The same folder with 4-byte inode numbers, once none needs 8 bytes."""
+    out = bytearray(data[:2]) + data[6:10]
+    at = XFS_DIR2_SF_HDR_SIZE_8
+    for _ in range(data[0]):
+        end = at + 3 + data[at] + ftype_size
+        out += data[at:end] + data[end + 4:end + 8]
+        at = end + 8
+    return out
+
+
 def _remove_entry_sf_v2(inode, sb, name):
     """Remove an entry from a dir2 shortform directory.
 
@@ -618,14 +623,13 @@ def _remove_entry_sf_v2(inode, sb, name):
     count = data[0]
     i8count = data[1]
     use_8byte = (i8count != 0)
-    real_count = i8count if use_8byte else count
     hdr_size = XFS_DIR2_SF_HDR_SIZE_8 if use_8byte else XFS_DIR2_SF_HDR_SIZE_4
     ino_size = 8 if use_8byte else 4
     ftype_size = 1 if has_ftype(sb) else 0
 
     offset = hdr_size
 
-    for i in range(real_count):
+    for i in range(count):
         if offset + 3 > len(data):
             break
         namelen = data[offset]
@@ -635,14 +639,15 @@ def _remove_entry_sf_v2(inode, sb, name):
 
         entry_name = data[offset + 3:offset + 3 + namelen]
         if entry_name == name_bytes:
+            number = data[offset + entry_total - ino_size:offset + entry_total]
+            big = int.from_bytes(number, 'big') > XFS_DIR2_MAX_SHORT_INUM
             # Found — remove by shifting remaining data left
             new_data = bytearray(data)
             new_data[offset:offset + entry_total] = b''
-            # Decrement count
-            if use_8byte:
-                new_data[1] = i8count - 1
-            else:
-                new_data[0] = count - 1
+            new_data[0] = count - 1
+            new_data[1] = i8count - big
+            if use_8byte and not new_data[1]:
+                new_data = _sf_v2_to_4byte(new_data, ftype_size)
             new_size = len(new_data)
 
             # Write back to raw
