@@ -17,6 +17,10 @@ from pyirix.efs.reader import (
     find_efs_partition, read_superblock, read_inode, read_dir_entries,
     EFS_MAGIC, EFS_MAGIC_NEW, EFS_BLOCK_SIZE, EFS_ROOT_INODE, S_IFMT, S_IFDIR,
 )
+from pyirix.efs.reader import (
+    get_all_extents, EFS_INOPBB, EFS_INODE_SIZE, EFS_MAX_EXTENTS, S_IFREG, S_IFLNK,
+)
+from pyirix.efs.builder import bit_free, mark_allocated, mark_free
 from pyirix.xfs.repair import Finding, CheckReport   # reuse the report types
 
 
@@ -39,6 +43,132 @@ def verify_checksum(f, part_offset):
     stored = struct.unpack('>I', sb_bytes[88:92])[0]
     computed = compute_checksum(sb_bytes)
     return (stored == computed, stored, computed)
+
+
+def iter_owned_extents(f, part_offset, sb):
+    """Yield (inode, first block, length) for every block a file holds.
+
+    Covers data blocks and the blocks of indirect extent tables, for regular
+    files, directories and symlinks; other types keep no blocks.
+    """
+    cgisize = sb['fs_cgisize']
+    for cg in range(sb['fs_ncg']):
+        f.seek(part_offset + (sb['fs_firstcg'] + cg * sb['fs_cgfsize'])
+               * EFS_BLOCK_SIZE)
+        table = f.read(cgisize * EFS_BLOCK_SIZE)
+        for i in range(len(table) // EFS_INODE_SIZE):
+            pos = i * EFS_INODE_SIZE
+            mode = (table[pos] << 8) | table[pos + 1]
+            if mode == 0 or mode & S_IFMT not in (S_IFREG, S_IFDIR, S_IFLNK):
+                continue
+            ino = cg * cgisize * EFS_INOPBB + i
+            inode = read_inode(f, part_offset, sb, ino)
+            extents = list(get_all_extents(f, part_offset, inode))
+            if inode['numextents'] > EFS_MAX_EXTENTS and inode['extents']:
+                # ex_offset of the first entry: how many of the 12 are in use
+                extents += inode['extents'][:inode['extents'][0]['offset']]
+            for e in extents:
+                yield ino, e['bn'], e['length']
+
+
+def data_ranges(sb):
+    """The (start, end) block ranges that may hold file data, one per CG.
+
+    The bitmap alone does not say this: IRIX leaves inode-table blocks marked
+    free (801 of 1069 on a 4.0.5 disk, 210640 on a 5.3 disk), and its
+    ``fs_tfree`` does not count them.  Keeping to one range per cylinder group
+    also keeps an extent from crossing into the next one.
+    """
+    replsb = sb['fs_replsb']
+    for cg in range(sb['fs_ncg']):
+        start = sb['fs_firstcg'] + cg * sb['fs_cgfsize']
+        end = min(start + sb['fs_cgfsize'], sb['fs_size'])
+        start += sb['fs_cgisize']
+        if start < replsb < end:
+            yield start, replsb
+            start = replsb + 1
+        elif start == replsb:
+            start += 1
+        if start < end:
+            yield start, end
+
+
+def _bitmap_offset(part_offset, sb):
+    return part_offset + (sb['fs_bmblock'] or 2) * EFS_BLOCK_SIZE
+
+
+def compare_bitmap(f, part_offset, sb):
+    """Compare the free-space bitmap with the files.
+
+    Returns (used_but_free, lost, bitmap, wanted): two block counts, the bitmap
+    on disk and the one the files call for.  Bits of inode tables are copied,
+    not judged: IRIX leaves some of them free.
+    """
+    f.seek(_bitmap_offset(part_offset, sb))
+    bitmap = f.read(sb['fs_bmsize'])
+    wanted = bytearray(bitmap)
+    limit = len(bitmap) * 8
+    ranges = [(s, min(e, limit)) for s, e in data_ranges(sb)]
+    for start, end in ranges:
+        b = start
+        while b < end:
+            if b & 7 == 0 and b + 8 <= end:
+                wanted[b >> 3] = 0xFF
+                b += 8
+            else:
+                mark_free(wanted, b)
+                b += 1
+    for b in range(min(sb['fs_firstcg'], limit)):     # boot block .. bitmap
+        mark_allocated(wanted, b)
+    if sb['fs_replsb'] < min(sb['fs_size'], limit):
+        mark_allocated(wanted, sb['fs_replsb'])
+    for _ino, bn, length in iter_owned_extents(f, part_offset, sb):
+        for b in range(bn, min(bn + length, limit)):
+            mark_allocated(wanted, b)
+    used_but_free = lost = 0
+    for i, (have, want) in enumerate(zip(bitmap, wanted)):
+        if have != want:
+            used_but_free += bin(have & ~want & 0xFF).count('1')
+            lost += bin(want & ~have & 0xFF).count('1')
+    return used_but_free, lost, bitmap, wanted
+
+
+def rebuild_bitmap(f, part_offset, dry_run=True):
+    """Rewrite the free-space bitmap and free count from the files.
+
+    For images changed by pyirix versions that wrote the bitmap bits in the
+    wrong order.  Refuses when two files claim the same block.
+    """
+    sb = read_superblock(f, part_offset)
+    if sb is None:
+        return {'changed': False, 'reason': 'no readable superblock'}
+    owner = {}
+    for ino, bn, length in iter_owned_extents(f, part_offset, sb):
+        for b in range(bn, bn + length):
+            if owner.setdefault(b, ino) != ino:
+                return {'changed': False, 'reason':
+                        f'block {b} is claimed by inodes {owner[b]} and {ino}'}
+    used_but_free, lost, bitmap, wanted = compare_bitmap(f, part_offset, sb)
+    if bytes(wanted) == bitmap:
+        return {'changed': False, 'reason': 'bitmap already matches the files'}
+    if not dry_run:
+        f.seek(_bitmap_offset(part_offset, sb))
+        f.write(bytes(wanted))
+        tfree = sum(bit_free(wanted, b) for s, e in data_ranges(sb)
+                    for b in range(s, min(e, len(wanted) * 8)))
+        for block in {1, sb['fs_replsb']} - {0}:
+            f.seek(part_offset + block * EFS_BLOCK_SIZE)
+            raw = bytearray(f.read(EFS_BLOCK_SIZE))
+            if not _looks_like_sb(raw):
+                continue
+            struct.pack_into('>i', raw, 48, tfree)
+            struct.pack_into('>I', raw, 88, compute_checksum(bytes(raw)))
+            f.seek(part_offset + block * EFS_BLOCK_SIZE)
+            f.write(bytes(raw))
+        f.flush()
+    return {'changed': not dry_run, 'reason':
+            f'{used_but_free} blocks in use were marked free, '
+            f'{lost} unused blocks were marked in use'}
 
 
 def _looks_like_sb(block):
@@ -115,6 +245,14 @@ def check_efs(f):
     else:
         n = len(read_dir_entries(f, part_offset, sb, root))
         r.add('PASS', 'root_inode', f"root directory readable ({n} entries)")
+
+    used_but_free, lost, _have, _want = compare_bitmap(f, part_offset, sb)
+    if used_but_free:
+        r.add('FAIL', 'bitmap', f"{used_but_free} blocks in use are marked free")
+    else:
+        r.add('PASS', 'bitmap', "no block of a file is marked free")
+    if lost:
+        r.add('WARN', 'bitmap_lost', f"{lost} unused blocks are marked in use")
     return r
 
 

@@ -270,6 +270,49 @@ PLATFORMS = {
         has_ioc=2,
         description="Indigo2 with R8000 (MIPS64)"
     ),
+    "ip19": PlatformInfo(
+        name="Onyx (R4400, Everest IP19)",
+        ip_number="IP19",
+        # The built PROM's ELF LOAD segment (the CPU PROM itself): "j entry" at
+        # 0x000, vectors, then entry at 0x3c0; 96720 B (0x179d0).
+        typical_sizes=(96720,),
+        cpu_arch="mips3",  # R4400 (MIPS III)
+        endian="big",
+        interleave=1,
+        has_mc=True,
+        has_hpc=0,      # Everest uses EPC/IO4, not HPC1/HPC3
+        has_ioc=0,      # no IOC2
+        description="Onyx R4400 / Everest IP19 (Everest)"
+    ),
+    "ip21": PlatformInfo(
+        name="POWER Onyx (R8000, Everest IP21)",
+        ip_number="IP21",
+        # The built PROM's ELF LOAD segment: linked at 0x800000041fc00000
+        # (K1), the loader reads it at 0xbfc00000; 167665 B (0x28ef1).
+        typical_sizes=(167665,),
+        cpu_arch="mips64",  # R8000 (TFP, MIPS IV 64-bit)
+        endian="big",
+        interleave=1,
+        has_mc=True,
+        has_hpc=0,      # Everest uses EPC/IO4, not HPC1/HPC3
+        has_ioc=0,      # no IOC2
+        description="POWER Onyx R8000 (Everest IP21)"
+    ),
+    "ip25": PlatformInfo(
+        name="POWER Challenge XL / Onyx (R10000, Everest IP25)",
+        ip_number="IP25",
+        # V6/ip25prom-1MB-4-2-1_9.hex decodes to 0x1f200 B (127488 B), the ELF
+        # LOAD segment of the same build; a 32-bit word swap yields the
+        # big-endian PROM image (j entry at 0x0, mfc0 k0,sr at 0x440).
+        typical_sizes=(127488,),
+        cpu_arch="mips64",  # R10000 (MIPS IV)
+        endian="big",
+        interleave=1,
+        has_mc=True,
+        has_hpc=0,      # Everest uses EPC/IO4, not HPC1/HPC3
+        has_ioc=0,      # no IOC2
+        description="POWER Challenge XL / Onyx R10000 (Everest IP25)"
+    ),
     "ip27": PlatformInfo(
         name="Origin 200/2000 (Onyx2)",
         ip_number="IP27",
@@ -367,17 +410,52 @@ PLATFORMS = {
         has_ioc=2,
         description="Project Virtuix IP55 paravirtual platform (not an SGI hardware ID)"
     ),
+    # The Everest family's IO4 board firmware (Onyx IP19, POWER Onyx IP21,
+    # POWER Challenge/Challenge XL IP25; IP23 in the 1.0 loader's table).  One
+    # IO4 flash image carries the segment loader plus the monitor built for each
+    # of those boards, so `everest` is the FAMILY a single image belongs to and
+    # not any one board's name -- see pyirix/prom/io4.py.  Keyed on the image's
+    # bytes (JKSW/JFK4 container), never the filename.
+    "everest": PlatformInfo(
+        name="Everest IO4 family (IP19 Onyx, IP21 POWER Onyx, IP25 POWER Challenge)",
+        ip_number="IO4",
+        # The six library images (all JKSW/JFK4, 0.4-1.0 MB); the CPU PROMs
+        # live inside the JKSW container as named segments.
+        typical_sizes=(697410, 1029914, 1035936, 386488, 369752),
+        cpu_arch="mips3",          # IO4 loader/monitors (segldr: -mips3)
+        endian="big",
+        interleave=1,
+        has_mc=False,              # the IO4 board carries its own I/O chips
+        has_hpc=0,
+        has_ioc=0,
+        description="Everest IO4 board PROMs (IP19/IP21/IP25 family; JKSW/JFK4)"
+    ),
 }
 
 
-def detect_platform(filename: str) -> Optional[str]:
+def detect_platform(filename: str, data: Optional[bytes] = None) -> Optional[str]:
     """
-    Detect platform from filename.
+    Detect platform from the image's bytes, then from its filename.
+
+    The bytes win when they name the platform themselves: an Everest IO4 board
+    PROM (``JKSW`` with a valid ``seginfo_t`` table, or a ``JFK4`` monitor whose
+    header checksum validates) is ``"everest"`` whatever the file is called --
+    the library files are called ``io4prom*.bin`` (or carry the IP19 CPU-PROM
+    string) while one image holds the monitors for IP19, IP21 and IP25 together
+    (pyirix/prom/io4.py).  With no ``data``, or for every other image, the
+    filename rules below apply unchanged.
 
     Examples:
         "Indy_ip24prom.070-9101-007.bin" -> "ip24"
         "4D20_ip6prom.BE.bin" -> "ip6"
+        any IO4 JKSW/JFK4 image (data=...)  -> "everest"
     """
+    if data is not None:
+        from .io4 import io4_platform
+        platform = io4_platform(data)
+        if platform is not None:
+            return platform
+
     filename_lower = filename.lower()
 
     # Project-defined paravirtual platforms (not SGI hardware IDs) -- explicit, documented
@@ -429,6 +507,18 @@ def detect_platform(filename: str) -> Optional[str]:
         return 'ip35'
     elif 'onyx2' in filename_lower or 'origin200' in filename_lower:
         return 'ip27'
+    # 'POWER Onyx' is the R8000 Everest IP21 (the ipNN token above already
+    # matches 'ip21'); 'onyx2'/'onyx3000' are caught above.
+    elif 'poweronyx' in filename_lower or 'power_onyx' in filename_lower \
+            or 'power onyx' in filename_lower:
+        return 'ip21'
+    # Everest IP25 (POWER Challenge XL, Onyx R10000): the ipNN token above
+    # already matches 'ip25'; these are the system names without it. 'onyx2'
+    # and 'onyx3000' are caught above, so a bare 'onyx' is the R10000 Onyx.
+    elif 'powerchallenge' in filename_lower \
+            or 'power_challenge' in filename_lower \
+            or 'everest' in filename_lower or 'onyx' in filename_lower:
+        return 'ip25'
 
     return None
 

@@ -60,6 +60,25 @@ def pack_extent(magic, bn, length, offset):
     return struct.pack('>II', word1, word2)
 
 
+# ── Free-space bitmap ────────────────────────────────────────────────
+#
+# One bit per basic block, 1 = free, LEAST significant bit first.  Measured on
+# three disks IRIX itself wrote (4.0.5 on IP6 and IP12, 5.3 on the Indy): read
+# this way no block of any file is marked free; read most significant bit first
+# 3, 28 and 947 blocks are.
+
+def bit_free(bitmap, block_num):
+    return bool(bitmap[block_num >> 3] & (1 << (block_num & 7)))
+
+
+def mark_allocated(bitmap, block_num):
+    bitmap[block_num >> 3] &= ~(1 << (block_num & 7)) & 0xFF
+
+
+def mark_free(bitmap, block_num):
+    bitmap[block_num >> 3] |= 1 << (block_num & 7)
+
+
 # ── Correct 0xBEEF Directory Block Builder ───────────────────────────
 
 def build_dir_blocks(entries):
@@ -96,7 +115,9 @@ def build_dir_blocks(entries):
 
         entries_in_block = []
         for e in remaining:
-            name_bytes = e[0].encode('ascii', errors='replace')
+            # bytes are stored as they are: a rewrite must not change names
+            name_bytes = (e[0] if isinstance(e[0], bytes)
+                          else e[0].encode('ascii', errors='replace'))
             entry_size = 5 + len(name_bytes)  # 4(ino) + 1(namelen) + name
             entries_in_block.append((e, name_bytes, entry_size))
 
@@ -266,16 +287,134 @@ def pack_superblock(fs_size, firstcg, cgfsize, cgisize, ncg,
 
 # ── SGI Volume Header ───────────────────────────────────────────────
 
-def build_volume_header(total_sectors, efs_start_sector):
-    """Build a 512-byte SGI volume header with partition table."""
+def _normalize_vd_entries(vd_entries):
+    """Return a list of {'name', 'lbn', 'nbytes', 'data'} dicts.
+
+    Accepts dicts with those keys (``lbn``/``nbytes``/``data`` optional) or
+    4-tuples ``(name, lbn, nbytes, data)``.  A missing ``nbytes`` is the length
+    of ``data``; a missing ``lbn`` (or 0 on an entry that carries data) is left
+    as None for the layout to place.
+    """
+    entries = list(vd_entries or ())
+    if len(entries) > NVDIR:
+        raise ValueError(
+            f"{len(entries)} volume directory entries do not fit in the "
+            f"header's {NVDIR} slots")
+    out = []
+    for e in entries:
+        if isinstance(e, dict):
+            name = e['name']
+            lbn = e.get('lbn')
+            data = e.get('data')
+            nbytes = e.get('nbytes')
+        else:
+            name, lbn, nbytes, data = e
+        if nbytes is None:
+            nbytes = len(data) if data is not None else 0
+        nm = str(name).encode('ascii')
+        if len(nm) > 8:
+            raise ValueError(f"volume directory name {name!r} is longer than 8 bytes")
+        if data is not None and len(data) != nbytes:
+            raise ValueError(f"volume directory entry {name!r}: nbytes={nbytes} "
+                             f"but data is {len(data)} bytes")
+        if data is not None and not lbn:
+            lbn = None
+        out.append({'name': str(name), 'lbn': lbn, 'nbytes': int(nbytes),
+                    'data': data})
+    return out
+
+
+def layout_vd_entries(vd_entries, start_lbn=2, limit_lbn=None):
+    """Resolve the lbn of every volume directory entry that carries data.
+
+    Entries with an explicit ``lbn`` keep it; the rest are placed sequentially
+    from ``start_lbn`` in 512-byte sectors, sector-aligned.  ``limit_lbn`` (the
+    first sector of the EFS partition, e.g.) makes an overflow a named error
+    instead of a file written over the filesystem.  Returns the resolved list.
+    """
+    entries = _normalize_vd_entries(vd_entries)
+    next_lbn = start_lbn
+    for e in entries:
+        if e['lbn'] is None:
+            if e['nbytes'] == 0:
+                e['lbn'] = 0
+                continue
+            e['lbn'] = next_lbn
+        if e['data'] is not None:
+            end = e['lbn'] + (e['nbytes'] + SECTOR_SIZE - 1) // SECTOR_SIZE
+            if e['lbn'] < 0 or (limit_lbn is not None and end > limit_lbn):
+                raise ValueError(
+                    f"volume directory entry {e['name']!r} ({e['nbytes']} bytes at "
+                    f"lbn {e['lbn']}) does not fit before sector {limit_lbn}")
+            next_lbn = max(next_lbn, end)
+    return entries
+
+
+def build_volume_header(total_sectors, efs_start_sector, *,
+                        rootpt=7, swappt=0, bootfile='',
+                        vd_entries=None, efs_ptype=PTYPE_EFS,
+                        efs_nblks=None, vh_nblks=None,
+                        pt_entries=None):
+    """Build a 512-byte SGI volume header with partition table.
+
+    The EFS partition is written at ``rootpt`` (default 7), typed ``efs_ptype``
+    (PTYPE_EFS=7, or PTYPE_SYSV=5 as a caller asks), starting at
+    ``efs_start_sector`` and running ``efs_nblks`` sectors (default: to the end
+    of the volume).  ``rootpt`` and ``swappt`` only ever name partitions that
+    exist: ``swappt=0`` (the default) declares no swap partition, and any other
+    ``swappt`` must be a partition present in the table (laid out by
+    ``pt_entries``) or the call is refused.
+
+    ``vd_entries`` is a list of volume-directory files, each
+    ``{'name', 'lbn', 'nbytes', 'data'}`` (or a 4-tuple).  Entries with data and
+    no ``lbn`` are placed sequentially from sector 2, before ``efs_start_sector``
+    -- the volume header's own 512 bytes are at sector 0, so the files live in
+    the same partition as the header and the PROM can load them by name from
+    ``dksc(0,1,8)``.  ``bootfile`` populates the 16-byte vh_bootfile field.
+    """
+    if vd_entries is None:
+        vd_entries = [{'name': 'sgilabel', 'lbn': 0, 'nbytes': VH_SIZE,
+                       'data': None}]
+    entries = layout_vd_entries(
+        vd_entries, start_lbn=2,
+        limit_lbn=efs_start_sector if efs_start_sector > 2 else None)
+
+    if efs_nblks is None:
+        efs_nblks = total_sectors - efs_start_sector
+    if vh_nblks is None:
+        vh_nblks = efs_start_sector
+    if rootpt in (8, 10):
+        raise ValueError(f"rootpt={rootpt} names a partition reserved for the "
+                         "volume header / whole volume")
+    extra = dict(pt_entries or {})
+    if rootpt in extra:
+        raise ValueError(f"pt_entries also sets rootpt={rootpt}")
+
+    parts = {i: {'nblks': 0, 'firstlbn': 0, 'type': 0} for i in range(NPARTAB)}
+    parts[8] = {'nblks': vh_nblks, 'firstlbn': 0, 'type': PTYPE_VOLHDR}
+    parts[10] = {'nblks': total_sectors, 'firstlbn': 0, 'type': PTYPE_VOLUME}
+    for i, p in extra.items():
+        parts[int(i)] = {'nblks': int(p.get('nblks', 0)),
+                         'firstlbn': int(p.get('firstlbn', 0)),
+                         'type': int(p.get('type', 0))}
+    parts[rootpt] = {'nblks': efs_nblks, 'firstlbn': efs_start_sector,
+                     'type': efs_ptype}
+    if swappt:
+        if swappt not in parts or parts[swappt]['nblks'] <= 0:
+            raise ValueError(
+                f"swappt={swappt} names a partition the header does not lay "
+                "out; pass pt_entries with that partition or swappt=0")
+    else:
+        swappt = 0
+
     data = bytearray(VH_SIZE)
 
     # Magic
     struct.pack_into('>I', data, 0, VHMAGIC)
-    # rootpt=0, swappt=1
-    struct.pack_into('>h', data, 4, 0)
-    struct.pack_into('>h', data, 6, 1)
-    # bootfile (empty)
+    struct.pack_into('>h', data, 4, rootpt)
+    struct.pack_into('>h', data, 6, swappt)
+    bf = bootfile.encode('ascii')[:16]
+    data[8:8 + len(bf)] = bf
 
     # Device parameters at offset 24, 48 bytes
     dp_offset = 24
@@ -283,29 +422,18 @@ def build_volume_header(total_sectors, efs_start_sector):
 
     # Volume directory at offset 72 (24 + 48)
     vd_offset = 72
-    # Entry 0: sgilabel
-    name = b'sgilabel'
-    data[vd_offset:vd_offset + len(name)] = name
-    struct.pack_into('>ii', data, vd_offset + 8, 0, VH_SIZE)
+    for i, e in enumerate(entries[:NVDIR]):
+        off = vd_offset + i * 16
+        nm = e['name'].encode('ascii')
+        data[off:off + len(nm)] = nm
+        struct.pack_into('>ii', data, off + 8, e['lbn'] or 0, e['nbytes'])
 
     # Partition table at offset 312 (72 + 15*16)
     pt_offset = vd_offset + NVDIR * 16
-
-    # Partition 7: EFS filesystem
-    pt7_off = pt_offset + 7 * 12
-    efs_nblks = total_sectors - efs_start_sector
-    struct.pack_into('>iii', data, pt7_off,
-                     efs_nblks, efs_start_sector, PTYPE_EFS)
-
-    # Partition 8: volume header
-    pt8_off = pt_offset + 8 * 12
-    struct.pack_into('>iii', data, pt8_off,
-                     efs_start_sector, 0, PTYPE_VOLHDR)
-
-    # Partition 10: entire volume
-    pt10_off = pt_offset + 10 * 12
-    struct.pack_into('>iii', data, pt10_off,
-                     total_sectors, 0, PTYPE_VOLUME)
+    for i in range(NPARTAB):
+        p = parts[i]
+        struct.pack_into('>iii', data, pt_offset + i * 12,
+                         p['nblks'], p['firstlbn'], p['type'])
 
     # Checksum at offset 504 (312 + 16*12)
     csum_offset = pt_offset + NPARTAB * 12
@@ -841,37 +969,37 @@ class EFSImageBuilder:
             bm_bytes = (self.fs_size + 7) // 8
             bitmap = bytearray(b'\xff' * bm_bytes)
 
-            def mark_allocated(block_num):
+            def take(block_num):
                 if 0 <= block_num < self.fs_size:
-                    bitmap[block_num // 8] &= ~(1 << (7 - (block_num % 8)))
+                    mark_allocated(bitmap, block_num)
 
             # Mark boot block (0) and superblock (1) as allocated
-            mark_allocated(0)
-            mark_allocated(1)
+            take(0)
+            take(1)
 
             # Mark bitmap blocks as allocated
             for b in range(self.bitmap_start,
                            self.bitmap_start + self.bitmap_blocks):
-                mark_allocated(b)
+                take(b)
 
             # Mark inode blocks in each CG as allocated
             for cg in range(self.ncg):
                 cg_start = self.firstcg + cg * self.cgfsize
                 for b in range(cg_start, cg_start + self.cgisize):
-                    mark_allocated(b)
+                    take(b)
 
             # Mark data blocks used by files/dirs as allocated
             for ino, (_, data_blocks) in inode_table.items():
                 for bn, chunk in data_blocks:
                     nblocks = (len(chunk) + EFS_BLOCK_SIZE - 1) // EFS_BLOCK_SIZE
                     for b in range(bn, bn + nblocks):
-                        mark_allocated(b)
+                        take(b)
 
             # Mark the revolving superblock (fs_size - 1) as allocated: it is
             # not file data, and a later writer that trusts this bitmap must
             # never put a file there (the live allocator in
             # pyirix.efs.operations allocates from this bitmap).
-            mark_allocated(self.fs_size - 1)
+            take(self.fs_size - 1)
 
             # Count free DATA blocks (only data areas, not inode/metadata)
             free_blocks = 0
@@ -880,7 +1008,7 @@ class EFSImageBuilder:
                 data_start = cg_start + self.cgisize
                 data_end = cg_start + self.cgfsize
                 for b in range(data_start, min(data_end, self.fs_size)):
-                    if bitmap[b // 8] & (1 << (7 - (b % 8))):
+                    if bit_free(bitmap, b):
                         free_blocks += 1
             # Pad to block boundary
             padded = bitmap + b'\x00' * (self.bitmap_blocks * EFS_BLOCK_SIZE - len(bitmap))
@@ -1227,7 +1355,9 @@ def _estimate_efs_blocks(files, symlinks, dirs):
 
 def mkfs_efs(output_path, files=None, symlinks=None, dirs=None,
              size_blocks=None, with_volume_header=True, quiet=True,
-             modes=None):
+             modes=None, vd_entries=None, bootfile='',
+             rootpt=7, swappt=0, efs_ptype=PTYPE_EFS,
+             efs_start_sector=EFS_PARTITION_START, pt_entries=None):
     """Create an SGI EFS filesystem image from scratch.
 
     files     : dict {path: bytes}        — regular files (parents auto-created)
@@ -1242,8 +1372,24 @@ def mkfs_efs(output_path, files=None, symlinks=None, dirs=None,
     dirs      : iterable of paths         — explicit (possibly empty) directories
     size_blocks   : total EFS basic blocks; auto-sized if None
     with_volume_header : if True, wrap the EFS partition in an SGI volume header
-                         at sector EFS_PARTITION_START (a real bootable-style
-                         disk image); if False, write a raw EFS partition.
+                         at sector ``efs_start_sector`` (default 64, a real
+                         bootable-style disk image); if False, write a raw EFS.
+    vd_entries : volume-directory files, each {'name', 'lbn', 'nbytes', 'data'}
+                 (or a 4-tuple).  Written into the volume header's s8 directory
+                 and, where ``data`` is given, into the volume header's own
+                 partition -- so the PROM can load them by name
+                 (``boot -f dksc(0,1,8)<name>``).  An entry with data and
+                 lbn=0/None is placed from sector 2, sector-aligned, before the
+                 EFS partition; a caller-placed entry keeps its lbn and must
+                 also end before the EFS partition.
+    bootfile  : the 16-byte vh_bootfile field (a default file name for the PROM)
+    rootpt    : partition number the EFS is written into (default 7)
+    swappt    : partition number named as swap, or 0 for none (default 0).
+                It must name a partition the completed table actually has
+                (pass pt_entries to lay one out) -- naming an empty one is
+                exactly the defect that left the IP6 seed unbootable.
+    efs_ptype : partition type for the EFS partition: PTYPE_EFS (7) or
+                PTYPE_SYSV (5) as the caller asks.
 
     Returns the path written.
     """
@@ -1281,10 +1427,28 @@ def mkfs_efs(output_path, files=None, symlinks=None, dirs=None,
     try:
         with (contextlib.redirect_stdout(sink) if quiet else contextlib.nullcontext()):
             b.build(tmp)
-        actual_total = EFS_PARTITION_START + b.fs_size
+        actual_total = efs_start_sector + b.fs_size
+        if vd_entries is None:
+            vd_entries = [{'name': 'sgilabel', 'lbn': 0, 'nbytes': VH_SIZE,
+                           'data': None}]
+        entries = layout_vd_entries(vd_entries, start_lbn=2,
+                                    limit_lbn=efs_start_sector)
+        vh = build_volume_header(actual_total, efs_start_sector, rootpt=rootpt,
+                                 swappt=swappt, bootfile=bootfile,
+                                 vd_entries=entries, efs_ptype=efs_ptype,
+                                 pt_entries=pt_entries)
+        # The volume header's own partition: sector 0 is the header, the
+        # volume-directory files sit at their lbns inside it, and the rest is
+        # padding up to the EFS partition.
+        front = bytearray(efs_start_sector * SECTOR_SIZE)
+        front[0:VH_SIZE] = vh
+        for e in entries:
+            if e['data'] is None or not e['nbytes']:
+                continue
+            off = e['lbn'] * SECTOR_SIZE
+            front[off:off + len(e['data'])] = e['data']
         with open(output_path, 'wb') as out:
-            out.write(build_volume_header(actual_total, EFS_PARTITION_START))
-            out.write(b'\x00' * (EFS_PARTITION_START * SECTOR_SIZE - VH_SIZE))
+            out.write(front)
             with open(tmp, 'rb') as efs_in:
                 while True:
                     chunk = efs_in.read(1024 * 1024)
