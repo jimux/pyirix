@@ -62,8 +62,12 @@ def test_states(make, kinds, state):  # noqa: F811
     f.seek(0)
     assert f.read() == before
     assert [x.level for x in repair.check_xfs(f, 0) if x.code == "log_pending"] == ["WARN"]
+    report = repair.check_xfs(f, 0)
+    assert not report.judged and not report.ok and not report.by_level("FAIL")
+    assert {x.level for x in report if x.code in ("free_list", "ag_trees", "root_inode", "dir_tree")} == {"WARN"}
     said = discard_pending_log(f, 0, sb)
     assert said == f"discarded {len(kinds)} transactions waiting in the XFS log"
+    assert repair.check_xfs(f, 0).ok
     assert discard_pending_log(f, 0, sb) is None
     ops.create_file(f, 0, sb, "/a", b"1")
 
