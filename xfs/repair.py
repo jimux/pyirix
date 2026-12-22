@@ -21,6 +21,7 @@ from pyirix.xfs.superblock import read_superblock, write_superblock, sash_compat
 from pyirix.xfs.alloc import read_agf, write_agf, read_free_list, FreeSpace
 from pyirix.xfs.ialloc import read_agi, _load_inobt
 from pyirix.xfs.inode import read_inode, get_extents
+from pyirix.xfs.log import log_state
 
 
 class Finding:
@@ -117,6 +118,10 @@ def check_xfs(f, part_offset):
     else:
         r.add('PASS', 'ag_headers', f"all {sb['sb_agcount']} AG header(s) valid")
 
+    state, count = log_state(f, part_offset, sb)
+    if state == 'pending':
+        r.add('WARN', 'log_pending',
+              f"the log holds {count} transactions; other findings may come from that")
     _check_ag_trees(f, part_offset, sb, r, {agno for agno, _what in bad_ag})
 
     # Root inode
@@ -445,7 +450,7 @@ def recover_superblock(f, part_offset, dry_run=True):
 
 
 def clean_log(f, part_offset, dry_run=True):
-    """Zero the internal log so a stale/dirty journal will not be replayed."""
+    """Zero the internal log.  Changes still waiting in it are lost."""
     sb = read_superblock(f, part_offset)
     if sb is None:
         return {'changed': False, 'reason': 'no readable superblock'}
