@@ -61,7 +61,7 @@ WIPED_EMPTY = "wiped-empty"
 WIPED_ZERO = "wiped-zero"
 WIPED_WHITESPACE = "wiped-whitespace"
 
-_WS = (0x20, 0x09, 0x0A, 0x0D)
+_WS = b" \t\n\r"
 _SAMPLE = 8192
 
 
@@ -75,10 +75,11 @@ def classify(data: bytes, size: int) -> str | None:
         return WIPED_EMPTY
     if not data:
         return None
-    sample = data[:_SAMPLE]
-    if all(b == 0 for b in sample):
+    # The first bytes decide for nearly every file; only when they look wiped is
+    # the rest read too: a good file may begin with a long run of zeros.
+    if not data[:_SAMPLE].strip(b"\0") and not data.strip(b"\0"):
         return WIPED_ZERO
-    if all(b in _WS for b in sample):
+    if not data[:_SAMPLE].strip(_WS) and not data.strip(_WS):
         return WIPED_WHITESPACE
     return None
 
@@ -108,7 +109,8 @@ class Report:
 
     @property
     def passed(self) -> bool:
-        return not self.wiped
+        """No wiped file, and at least one file was looked at."""
+        return self.scanned > 0 and not self.wiped
 
 
 def _open_xfs(path):
@@ -231,7 +233,9 @@ def format_report(rep: Report) -> str:
         lines.append(f"  not read (>{len(rep.unread)} entries, e.g. >max_read or absent): "
                      f"{rep.unread[:5]}{' …' if len(rep.unread) > 5 else ''}")
     lines.append("")
-    if not rep.findings:
+    if not rep.scanned:
+        lines.append("  [FAIL] no file was looked at")
+    elif not rep.findings:
         lines.append("  [PASS] no wiped-data signatures found")
     else:
         for fnd in rep.findings:
