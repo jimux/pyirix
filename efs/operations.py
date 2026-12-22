@@ -580,7 +580,12 @@ def _add_dir_entry(f, part_offset, sb, parent_ino, name, child_ino):
 
     if new_blocks <= old_block_count:
         # Fits in the already-allocated blocks -- no bitmap change, no
-        # extent-table change, just new content + size/mtime.
+        # extent-table change, just new content + size/mtime.  IRIX packs
+        # less tightly than we do, so blocks may be left over.  A folder's
+        # size must cover all its blocks (fsck: POSSIBLE DIR SIZE ERROR):
+        # keep them as empty blocks, as IRIX does after deletes.
+        empty = struct.pack('>HBB', EFS_DIRBLK_MAGIC, 0, 0).ljust(EFS_BLOCK_SIZE, b'\0')
+        new_data += empty * (old_block_count - new_blocks)
         _write_data_to_extents(f, part_offset, _extents_with_offsets(old_raw),
                                new_data)
         _patch_inode_size_mtime(f, part_offset, sb, parent_ino,

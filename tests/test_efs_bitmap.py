@@ -45,7 +45,58 @@ def _consistent(f):
     assert not set(owned) & free, "IRIX sees blocks of files as free"
     assert not set(owned) & _inode_blocks(sb), "file data in an inode table"
     assert len(free - _inode_blocks(sb)) == sb['fs_tfree']
+    # inodes 0 and 1 count as used; a folder's size covers all its blocks
+    used = 0
+    for bn in sorted(_inode_blocks(sb)):
+        f.seek(bn * 512)
+        for raw in struct.iter_unpack(">H6xI16xh98x", f.read(512)):
+            used += raw[0] != 0
+    assert sb['fs_tinode'] == 4 * len(_inode_blocks(sb)) - 2 - used
+    for ino, size, blocks in _folders(f, sb):
+        assert size == 512 * blocks, ino
     assert repair.check_efs(f).ok
+
+
+def _folders(f, sb):
+    held = {}
+    for ino, _bn, n in repair.iter_owned_extents(f, 0, sb):
+        held[ino] = held.get(ino, 0) + n
+    for ino, n in held.items():
+        inode = reader.read_inode(f, 0, sb, ino)
+        if inode['mode'] >> 12 == 4:
+            yield ino, inode['size'], n
+
+
+def test_a_loosely_packed_folder_keeps_its_size(tmp_path):
+    """IRIX packs folders less tightly.  The new, smaller contents left the
+    size at 4 blocks of 5: fsck said POSSIBLE DIR SIZE ERROR."""
+    p, _files = _build(tmp_path)
+    with open(p, "r+b") as f:
+        sb = reader.read_superblock(f, 0)
+        for i in range(60):
+            ops.create_file(f, 0, sb, f"/d0/a_long_name_{i:03d}", b"")
+        ino = ops.resolve_path(f, 0, sb, "/d0")
+        inode = reader.read_inode(f, 0, sb, ino)
+        ext, = inode['extents']
+        f.seek(ext['bn'] * 512)
+        blocks = f.read(ext['length'] * 512)
+        names = {n for n, _i in reader.read_dir_entries(f, 0, sb, inode)}
+        # as after many deletes: only the first name is left in each block
+        kept = set()
+        for at in range(0, len(blocks), 512):
+            f.seek(ext['bn'] * 512 + at + 3)
+            f.write(b"\x03" if not at else b"\x01")
+        kept = {n for n, _i in reader.read_dir_entries(f, 0, sb, inode)}
+        assert 0 < len(kept) < len(names) and ext['length'] > 2
+        ops.create_file(f, 0, sb, "/d0/new", b"x")
+        after = reader.read_inode(f, 0, sb, ino)
+        assert after['size'] == inode['size']
+        assert {n for n, _i in reader.read_dir_entries(f, 0, sb, after)} == kept | {"new"}
+        report = repair.check_efs(f)
+        assert not [x for x in report if x.code == "dir_size" and x.level != "PASS"]
+        f.seek(sb['fs_firstcg'] * 512 + ino * 128 + 8)
+        f.write(struct.pack(">i", inode['size'] - 512))
+        assert [x.level for x in repair.check_efs(f) if x.code == "dir_size"] == ["FAIL"]
 
 
 def test_mkfs_bitmap_matches_irix_order(tmp_path):
