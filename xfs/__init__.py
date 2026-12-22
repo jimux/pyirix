@@ -83,6 +83,7 @@ from pyirix.xfs.ondisk import (
 
 # B+tree
 from pyirix.xfs.btree import BTreeCursor
+from pyirix.xfs.log import log_state, XFSLogNotEmptyError
 
 # Allocation
 from pyirix.xfs.alloc import (

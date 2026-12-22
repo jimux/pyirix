@@ -31,13 +31,18 @@ from pyirix.xfs.dirv1 import DirV1, create_v1
 from pyirix.xfs.ondisk import has_dirv2
 from pyirix.xfs.alloc import alloc_blocks_for_file, free_fsblocks
 from pyirix.xfs.ialloc import alloc_inode, free_inode
+from pyirix.xfs.log import require_empty_log
 from pyirix.staged import StagedFile
 
 
 def _staged(op):
-    """Run *op* on a staged view; the image and *sb* change only on success."""
+    """Run *op* on a staged view; the image and *sb* change only on success.
+
+    Refuses when the log holds changes of IRIX: see log.py.
+    """
     @functools.wraps(op)
     def run(f, part_offset, sb, *args, **kwargs):
+        require_empty_log(f, part_offset, sb)
         staged, work_sb = StagedFile(f), dict(sb)
         result = op(staged, part_offset, work_sb, *args, **kwargs)
         staged.commit()
