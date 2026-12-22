@@ -21,6 +21,7 @@ import struct
 import subprocess
 import tempfile
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
 
@@ -64,6 +65,12 @@ NBD_CMD_FLUSH = 3
 # NBD hard limit is 32 MiB per request; stay under it.
 _MAX_CHUNK = 16 * 1024 * 1024
 
+# Read cache: file system metadata is read in pieces of 256 to 4096 bytes that
+# lie close together, and each request costs a round trip to qemu-nbd. 64 KiB is
+# qcow2's usual cluster; 512 blocks are 32 MiB.
+_CACHE_BLOCK = 64 * 1024
+_CACHE_BLOCKS = 512
+
 
 class NbdError(OSError):
     """An NBD protocol or command error."""
@@ -88,13 +95,20 @@ def _read_u64(sock):
 
 
 class NbdFile:
-    """A seekable file-like object over an NBD export."""
+    """A seekable file-like object over an NBD export.
+
+    Small reads go through a cache of whole blocks. Every write goes to the
+    server at once and then into the cached blocks it touches, so reads and the
+    image never differ. Nobody else can change the image meanwhile: qemu-nbd
+    holds QEMU's image lock.
+    """
 
     def __init__(self, sock, size: int, readonly: bool):
         self._sock = sock
         self._size = size
         self._pos = 0
         self._handle = 0
+        self._cache = OrderedDict()     # block number -> bytearray
         self.readonly = readonly
         self.closed = False
 
@@ -150,25 +164,38 @@ class NbdFile:
     def seekable(self):
         return True
 
-    def read(self, n=-1):
-        if n is None or n < 0:
-            n = max(0, self._size - self._pos)
-        n = min(n, max(0, self._size - self._pos))
+    def _fetch(self, offset, n):
+        """Read n bytes at offset from the server."""
         out = bytearray()
         while len(out) < n:
             want = min(_MAX_CHUNK, n - len(out))
-            handle = self._request(NBD_CMD_READ, self._pos + len(out), want)
-            magic = _read_u32(self._sock)
-            if magic != NBD_REPLY_MAGIC:
-                raise NbdError(f"bad NBD read reply magic 0x{magic:08x}")
-            error = _read_u32(self._sock)
-            got = _read_u64(self._sock)
-            if got != handle:
-                raise NbdError("NBD read reply handle mismatch")
-            if error != 0:
-                raise NbdError(f"NBD read failed with error {error}")
+            self._flush_reply(self._request(NBD_CMD_READ, offset + len(out), want))
             out += _recv_exact(self._sock, want)
-        self._pos += len(out)
+        return out
+
+    def _block(self, number):
+        block = self._cache.get(number)
+        if block is None:
+            start = number * _CACHE_BLOCK
+            block = self._fetch(start, min(_CACHE_BLOCK, self._size - start))
+            self._cache[number] = block
+            if len(self._cache) > _CACHE_BLOCKS:
+                self._cache.popitem(last=False)
+        else:
+            self._cache.move_to_end(number)
+        return block
+
+    def read(self, n=-1):
+        left = max(0, self._size - self._pos)
+        n = left if n is None or n < 0 else min(n, left)
+        if n >= _CACHE_BLOCK:
+            out = self._fetch(self._pos, n)
+        else:
+            out = bytearray()
+            while len(out) < n:
+                number, at = divmod(self._pos + len(out), _CACHE_BLOCK)
+                out += self._block(number)[at:at + n - len(out)]
+        self._pos += n
         return bytes(out)
 
     def readinto(self, b):
@@ -183,8 +210,19 @@ class NbdFile:
         total = 0
         while total < len(mv):
             chunk = mv[total:total + _MAX_CHUNK]
+            touched = range(self._pos // _CACHE_BLOCK,
+                            (self._pos + len(chunk) - 1) // _CACHE_BLOCK + 1)
+            # Out of the cache first: after a failed write nobody knows what the
+            # image holds.
+            cached = {b: self._cache.pop(b) for b in touched if b in self._cache}
             handle = self._request(NBD_CMD_WRITE, self._pos, len(chunk), chunk.tobytes())
             self._flush_reply(handle)
+            for number, block in cached.items():
+                start = self._pos - number * _CACHE_BLOCK
+                piece = chunk[max(0, -start):len(block) - start]
+                start = max(0, start)
+                block[start:start + len(piece)] = piece
+                self._cache[number] = block
             self._pos += len(chunk)
             total += len(chunk)
         return len(mv)
@@ -204,6 +242,8 @@ class NbdFile:
                 ">IHHQQI", NBD_REQUEST_MAGIC, 0, NBD_CMD_DISC, 0, 0, 0))
         except OSError:
             pass
+        self._cache.clear()
+        self._sock.close()
 
     def __enter__(self):
         return self
