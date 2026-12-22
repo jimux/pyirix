@@ -469,6 +469,12 @@ class EFSReadbackError(RuntimeError):
     """A file staged into the image does not read back byte-identical."""
 
 
+# What IRIX's own disks have: 8 to 13 blocks for each inode, and on small ones
+# cylinder groups of 4896 blocks (irix53-indy-xz, ip12- and ip6-irix405).
+BLOCKS_PER_INODE = 10
+CG_BLOCKS = 4896
+
+
 class EFSImageBuilder:
     """Builds a correct SGI EFS filesystem image from files.
 
@@ -484,6 +490,9 @@ class EFSImageBuilder:
         # budget is honoured and a volume that cannot hold the tree is refused).
         self.total_blocks = total_blocks
         self.auto_size = auto_size
+        # A disk of a given size is for later use too: give it the inodes IRIX's
+        # mkfs would, unless its files then no longer fit.
+        self.inodes_for_disk = not auto_size
         self.files = {}       # path -> (mode, size, data_or_target)
         self.dirs = {}        # path -> list of child names
         self.next_inode = EFS_ROOT_INODE + 1
@@ -564,6 +573,12 @@ class EFSImageBuilder:
 
         # Number of CGs
         self.ncg = max(1, (needed_inodes + inodes_per_cg - 1) // inodes_per_cg)
+
+        disk_inodes = self.total_blocks // BLOCKS_PER_INODE
+        if self.inodes_for_disk and disk_inodes > needed_inodes:
+            self.ncg = max(1, self.total_blocks // CG_BLOCKS)
+            per_cg = -(-disk_inodes // self.ncg)
+            self.cgisize = -(-per_cg // EFS_INOPBB)
 
         # Bitmap
         bitmap_bits = self.total_blocks
@@ -774,12 +789,18 @@ class EFSImageBuilder:
             try:
                 inode_table = self._plan()
             except EFSFullError:
+                if self.inodes_for_disk:
+                    self.inodes_for_disk = False
+                    continue
                 if not self.auto_size:
                     raise
                 self.total_blocks = self._grown_total_blocks()
                 continue
             if self.next_data_block <= self.fs_size - 1:
                 return inode_table
+            if self.inodes_for_disk:
+                self.inodes_for_disk = False
+                continue
             if not self.auto_size:
                 raise EFSFullError(
                     f"EFS plan needs block {self.next_data_block} but the "
