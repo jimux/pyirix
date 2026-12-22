@@ -568,6 +568,7 @@ def _process_idb(idb_path: Path, staged_root: Path, output_dir: Path,
                 "size": e.size,
                 "cmpsize": e.cmpsize,
                 "offset": e.offset,
+                "sum": e.sum,
                 "source_archive_image_path": f"{idb_dir_rel}{archive}",
                 "extracted_to": None,
                 "hash": None,
@@ -594,6 +595,7 @@ def _process_idb(idb_path: Path, staged_root: Path, output_dir: Path,
         "retain_extractions": retain_extractions,
         "archives_used": stats["archives"],
         "archives_missing": stats["missing_archives"],
+        "files_wrong": stats["wrong"],
         "source_archives": source_archives,
         "files_written": stats["files"],
         "files_hashed": files_hashed,
@@ -610,6 +612,7 @@ def _process_idb(idb_path: Path, staged_root: Path, output_dir: Path,
         "extract_manifest_json": _rel_posix(extract_manifest_path, output_dir),
         "archives_used": stats["archives"],
         "archives_missing": stats["missing_archives"],
+        "files_wrong": len(stats["wrong"]),
         "files_written": stats["files"],
         "files_hashed": files_hashed,
     }, archives_expected
@@ -866,7 +869,7 @@ def _build_reverify_index(entries: list, install_dir: Path, product: str) -> dic
     mis-derive 125 files.) So: group everything, reconstruct over everything,
     and only narrow down when building the returned index.
 
-    Returns {install_path: (archive_path, offset, size, cmpsize)} covering
+    Returns {install_path: (archive_path, IDBEntry)} covering
     only entries a re-verify is actually possible for (archive resolvable).
     """
     by_archive: dict = {}
@@ -882,7 +885,8 @@ def _build_reverify_index(entries: list, install_dir: Path, product: str) -> dic
         synth = [
             IDBEntry(type="f", mode=0, owner="", group="", install_path=e["install_path"],
                     subsystem=e.get("subsystem", ""), size=e.get("size", 0),
-                    cmpsize=e.get("cmpsize", 0), offset=e.get("offset", 0))
+                    cmpsize=e.get("cmpsize", 0), offset=e.get("offset", 0),
+                    sum=e.get("sum", 0))
             for e in group
         ]
         if synth and all(se.offset == 0 for se in synth):
@@ -894,7 +898,7 @@ def _build_reverify_index(entries: list, install_dir: Path, product: str) -> dic
             # (which processes entries in this same order)
             if e.get("extracted_to") or not e.get("hash") or not e.get("size"):
                 continue
-            index[_dest_key(se.install_path)] = (archive_path, se.offset, se.size, se.cmpsize)
+            index[_dest_key(se.install_path)] = (archive_path, se)
     return index
 
 
@@ -1155,20 +1159,14 @@ def validate_output(source: Path, output_dir: Path, staging_dir: Optional[Path] 
                     # WAS recorded at extraction time -- re-derive the content
                     # straight from the source image's archive (no materialized
                     # copy needed) and check it still matches.
-                    # offset/size/cmpsize come bundled from the SAME winning
-                    # entry (see _build_reverify_index) -- never mix this
-                    # entry's own size/cmpsize with a different duplicate's
-                    # offset, or the byte range read is nonsense.
-                    archive_path, offset, size, cmpsize = reverify_index[_dest_key(entry["install_path"])]
+                    # The winning entry (see _build_reverify_index), not this
+                    # one: a duplicate has another offset and size.
+                    archive_path, winner = reverify_index[_dest_key(entry["install_path"])]
                     if str(archive_path) not in archive_bytes_cache:
                         archive_bytes_cache[str(archive_path)] = archive_path.read_bytes()
                     sw_bytes = archive_bytes_cache[str(archive_path)]
-                    fake = IDBEntry(type="f", mode=0, owner="", group="",
-                                    install_path=entry["install_path"],
-                                    subsystem=entry.get("subsystem", ""),
-                                    size=size, cmpsize=cmpsize, offset=offset)
                     actual_hash = hashlib.new(entry.get("hash_algo", hash_algo),
-                                              extract_one(sw_bytes, fake)).hexdigest()
+                                              extract_one(sw_bytes, winner)).hexdigest()
                     if actual_hash != entry.get("hash"):
                         files_hash_mismatch += 1
                         problems.append({"type": "hash_mismatch_against_image",
