@@ -21,9 +21,9 @@ Every static module is runnable as a script: `python3 -m pyirix.debug.<module>`.
 | `mipsasm` | Assemble MIPS → BE words | Wraps `mips-elf-as`/`objcopy`; emits hex, C arrays, or pointer-assignment trampolines |
 | `strings` | Resolve string references | Tracks `lui`+`addiu`/`ori` register pairs, reads the pointed-at C string |
 | `syscalls` | Inventory ioctl constants | Catches `lui+ori` immediates that decode as `_IO`-style ioctl command words |
-| `xref` | Find callers of a function | Encodes the exact `jal <target>` word and byte-searches kernel text |
+| `xref` | Find callers of a function | Encodes the exact `jal <target>` word and searches all code within its 256 MB, wherever the kernel is linked; status 2 if there is none |
 | `callgraph` | Whole-binary call graph | Scans every `jal`, builds callees/callers maps, supports BFS path queries |
-| `dataref` | Find references to an address | Scans for the address as a stored data word, reports nearest object/function symbols |
+| `dataref` | Find references to an address | Finds the address as a stored data word and in code that builds it after a `lui`; reports the nearest symbols |
 | `syms` | Generate / drift-check symbol JSON | Parses `readelf -sW`; `drift` flags when a saved JSON diverges from the live kernel |
 | `modules` | Partition a DWARF ELF into source modules | Uses `.debug_line` to map each function address back to its `.c` file |
 

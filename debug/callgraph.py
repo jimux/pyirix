@@ -17,6 +17,8 @@ CG = os.environ.get("KCG", "/workspace/xsgi_callgraph.json")
 
 
 def load(elf):
+    """The file and its sections, (flags, address, offset, size). What takes no
+    room in the file, .bss, has size 0."""
     d = open(elf, "rb").read()
     is64 = d[4] == 2
     shoff = struct.unpack(">Q" if is64 else ">I", d[(0x28 if is64 else 0x20):(0x30 if is64 else 0x24)])[0]
@@ -31,6 +33,8 @@ def load(elf):
         else:
             fl = struct.unpack(">I", e[8:12])[0]; addr = struct.unpack(">I", e[12:16])[0]
             off = struct.unpack(">I", e[16:20])[0]; sz = struct.unpack(">I", e[20:24])[0]
+        if struct.unpack(">I", e[4:8])[0] == 8:     # SHT_NOBITS
+            sz = 0
         secs.append((fl, addr & 0xffffffff, off, sz))
     return d, secs
 
