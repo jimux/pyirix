@@ -64,9 +64,11 @@ class Subsystem:
     version: int        # ver1 from image record (opaque version comparator)
     file_count: int
     install_size: int
-    prereqs: list       # list[Prereq]
+    prereqs: list       # list[Prereq], of all groups
     hw_expr: str        # raw text dep expression for hw tests
     dist_source: str    # path of the dist dir/file it came from
+    # Alternatives: the subsystem can be installed if one group is satisfied.
+    prereq_groups: list = field(default_factory=list)   # list[list[Prereq]]
 
 
 @dataclass
@@ -259,12 +261,13 @@ def parse_spec(data: bytes, source: str = "") -> list:
           [str]       unknown str  (may be hw dep expression)
           [4 bytes]   unknown int
           [2 bytes]   nreplace → nreplace × (3 strings + 2 ints)
-          [2 bytes]   skip  (after replace block)
-          [2 bytes]   nprereq → nprereq × (3 strings + 2 ints)
-          [2 bytes]   trailing skip  (only if nprereq > 0)
-          if type > 7:
+          [2 bytes]   ngroups → ngroups × (count + count × (3 strings + 2 ints)),
+                      the prereqs: one group must be satisfied
+          [2 bytes]   0
+          if type > 5:
             [2 bytes] nincompat → nincompat × (3 strings + 2 ints)
-            [2 bytes] skip
+          if type > 7:
+            [2 bytes] 0
             [2 bytes] numstr → numstr strings
           if type > 8:
             [2 bytes] nupdates → nupdates × (3 strings + 2 ints)
@@ -273,6 +276,7 @@ def parse_spec(data: bytes, source: str = "") -> list:
         return []
 
     rdr = _SpecReader(data)
+    subsystems = []
     try:
         # Skip the fixed 20-byte header
         rdr.skip(20)
@@ -307,8 +311,6 @@ def parse_spec(data: bytes, source: str = "") -> list:
             for _ in range(j):
                 rdr.read_str()
             image_count = rdr.read_short()
-
-        subsystems = []
 
         for _img_idx in range(image_count):
             # k flags — if 0, read another short (eoe_6528m edge case)
@@ -355,21 +357,20 @@ def parse_spec(data: bytes, source: str = "") -> list:
                 # Replace entries — MUST be parsed before reading the skip short
                 nreplace = rdr.read_short()
                 _replace_entries = _parse_entry_list(rdr, nreplace)
-                # Skip short comes AFTER parsing replace entries
-                rdr.read_short()
 
-                # Prereq entries
-                nprereq = rdr.read_short()
-                prereq_entries = _parse_entry_list(rdr, nprereq)
-                # Trailing skip only when nprereq > 0
-                if nprereq > 0:
-                    rdr.read_short()
+                # Prereq groups: one of them must be satisfied as a whole
+                groups = [_parse_entry_list(rdr, rdr.read_short())
+                          for _ in range(rdr.read_short())]
 
-                # type > 7: incompat block + numstr extra strings
+                rdr.read_short()                    # 0 in all known files
+
+                # type > 5: products that cannot be installed beside this one
+                if spec_type > 5:
+                    _incompat_entries = _parse_entry_list(rdr, rdr.read_short())
+
+                # type > 7: a short (0 in all known files), then strings
                 if spec_type > 7:
-                    nincompat = rdr.read_short()
-                    _incompat_entries = _parse_entry_list(rdr, nincompat)
-                    rdr.read_short()  # skip
+                    rdr.read_short()
                     numstr = rdr.read_short()
                     for _ in range(numstr):
                         rdr.read_str()
@@ -380,16 +381,7 @@ def parse_spec(data: bytes, source: str = "") -> list:
                     _parse_entry_list(rdr, nupdates)
 
                 # Build Prereq objects from parsed entries
-                prereqs = []
-                for s1, s2, s3, min_ver, max_ver in prereq_entries:
-                    if s1 and s2 and s3:
-                        prereqs.append(Prereq(
-                            product=s1,
-                            sub_type=s2,
-                            sub_name=s3,
-                            min_ver=min_ver,
-                            max_ver=max_ver,
-                        ))
+                prereq_groups = [[Prereq(*e) for e in g if all(e[:3])] for g in groups]
 
                 # hw_expr: check unknown_str for hardware dependency keywords
                 hw_expr = ""
@@ -416,17 +408,19 @@ def parse_spec(data: bytes, source: str = "") -> list:
                     version=ver1,
                     file_count=0,
                     install_size=0,
-                    prereqs=prereqs,
+                    prereqs=[p for g in prereq_groups for p in g],
                     hw_expr=hw_expr,
                     dist_source=source,
+                    prereq_groups=prereq_groups,
                 ))
 
         return subsystems
 
-    except (EOFError, struct.error):
-        # Return whatever subsystems were successfully parsed before the error.
-        # Some spec files (e.g. motif_eoe Foundation 1) have malformed records
-        # in the last subsystem; partial results are better than nothing.
+    except (EOFError, struct.error) as exc:
+        # Partial results are better than none, but not in silence: what is
+        # missing here is missing from the conflict forecast.
+        print(f"WARNING: spec {source or '?'}: only {len(subsystems)} subsystems "
+              f"read, then: {exc}", file=sys.stderr)
         return subsystems
 
 
@@ -541,7 +535,9 @@ class Corpus:
                 continue
 
             stem = entry.name  # no extension for spec files
-            subs = parse_spec(data, source=source)
+            subs = parse_spec(data, source=str(entry))
+            for sub in subs:
+                sub.dist_source = source
             if subs:
                 # All subsystems in a spec share the same ver1; use the first
                 spec_by_stem[stem] = subs[0].version
@@ -746,6 +742,29 @@ class Corpus:
                 selected.add(name)
         return selected
 
+    def _prereq_conflict(self, sub_name: str, prereq: Prereq):
+        """The Conflict of one prereq with this corpus, or None."""
+        needs = prereq.subsystem_name
+        installed = self._subsystems.get(needs)
+        if installed is None:
+            return Conflict(
+                subsystem=sub_name,
+                kind='missing_prereq',
+                detail=(f"{sub_name} requires {needs} "
+                        f"[{prereq.min_ver}..{prereq.max_ver}] — not in corpus"),
+                prereq=prereq,
+            )
+        if not prereq.version_satisfied(installed.version):
+            return Conflict(
+                subsystem=sub_name,
+                kind='version_range',
+                detail=(f"{sub_name} requires {needs} version "
+                        f"[{prereq.min_ver}..{prereq.max_ver}], "
+                        f"have {installed.version}"),
+                prereq=prereq,
+            )
+        return None
+
     def conflicts(self, hw: HardwareConfig) -> SubsystemConflictReport:
         """Compute all conflicts for the given hardware config.
 
@@ -806,28 +825,13 @@ class Corpus:
                     continue
 
             # ── 3 & 4. Binary prereqs (V630/V650) ────────────────────────
-            for prereq in sub.prereqs:
-                prereq_sub = prereq.subsystem_name
-
-                if prereq_sub not in all_sub_names:
-                    conflicts_list.append(Conflict(
-                        subsystem=sub_name,
-                        kind='missing_prereq',
-                        detail=(f"{sub_name} requires {prereq_sub} "
-                                f"[{prereq.min_ver}..{prereq.max_ver}] — not in corpus"),
-                        prereq=prereq,
-                    ))
-                else:
-                    installed = self._subsystems[prereq_sub]
-                    if not prereq.version_satisfied(installed.version):
-                        conflicts_list.append(Conflict(
-                            subsystem=sub_name,
-                            kind='version_range',
-                            detail=(f"{sub_name} requires {prereq_sub} version "
-                                    f"[{prereq.min_ver}..{prereq.max_ver}], "
-                                    f"have {installed.version}"),
-                            prereq=prereq,
-                        ))
+            # One satisfied group is enough; else report the group that is
+            # nearest to it.
+            failed = []
+            for group in sub.prereq_groups or [sub.prereqs]:
+                failed.append([c for c in (self._prereq_conflict(sub_name, p)
+                                           for p in group) if c])
+            conflicts_list += min(failed, key=len)
 
         keep_set = {c.subsystem for c in conflicts_list}
         return SubsystemConflictReport(conflicts=conflicts_list, keep_set=keep_set)
