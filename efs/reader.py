@@ -22,6 +22,8 @@ import struct
 import sys
 from pathlib import Path
 
+from pyirix.hostpath import new_file_path
+
 # ── SGI Volume Header constants ──────────────────────────────────────
 
 VHMAGIC = 0x0BE5A941
@@ -553,8 +555,7 @@ def extract_recursive(f, part_offset, sb, inode_num, path,
                 rel = path.lstrip('/')
 
             if rel:
-                host_dir = os.path.join(dest_dir, rel)
-                os.makedirs(host_dir, exist_ok=True)
+                os.makedirs(new_file_path(dest_dir, rel), exist_ok=True)
                 stats['dirs'] += 1
 
         for name, ino in entries:
@@ -578,12 +579,10 @@ def extract_recursive(f, part_offset, sb, inode_num, path,
         if not rel:
             return stats
 
-        host_path = os.path.join(dest_dir, rel)
-        os.makedirs(os.path.dirname(host_path), exist_ok=True)
-
         if ft == S_IFLNK:
             try:
                 target = read_symlink_target(f, part_offset, sb, inode)
+                host_path = new_file_path(dest_dir, rel)
                 if os.path.lexists(host_path):
                     os.unlink(host_path)
                 os.symlink(target, host_path)
@@ -595,7 +594,7 @@ def extract_recursive(f, part_offset, sb, inode_num, path,
         elif ft == S_IFREG:
             try:
                 data = read_file_data(f, part_offset, sb, inode)
-                with open(host_path, 'wb') as out:
+                with open(new_file_path(dest_dir, rel), 'wb') as out:
                     out.write(data)
                 stats['files'] += 1
             except Exception as e:

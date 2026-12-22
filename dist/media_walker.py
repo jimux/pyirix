@@ -76,6 +76,7 @@ from pyirix.dist.archive import (
 from pyirix.dist.idb import IDBEntry, parse_idb
 from pyirix.dist.parser import parse_spec
 from pyirix.efs.extract import extract_efs
+from pyirix.hostpath import host_path as host_path_below
 from pyirix.iso.extract import extract_recursive as iso_extract_recursive
 from pyirix.iso.extract import is_iso9660
 from pyirix.tmpdir import tmp_dir, tmp_root
@@ -422,6 +423,8 @@ def _rmtree(path: Path) -> None:
         for root, dirs, files in os.walk(path, topdown=False):
             for name in dirs + files:
                 p = os.path.join(root, name)
+                if os.path.islink(p):
+                    continue         # chmod would change what it points to
                 try:
                     os.chmod(p, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
                 except OSError:
@@ -550,7 +553,10 @@ def _process_idb(idb_path: Path, staged_root: Path, output_dir: Path,
 
         for e in file_entries:
             rel = e.install_path.lstrip("/")
-            host_path = data_root / rel
+            try:
+                host_path = host_path_below(data_root, rel)
+            except OSError:          # links in a circle: nothing was written
+                host_path = data_root / rel
             archive = archive_of_entry(e)
             record = {
                 "install_path": e.install_path,
