@@ -3144,7 +3144,7 @@ def cmd_build_dist(args):
         print("\nBuilding final disk image with volume header...")
         os.makedirs(os.path.dirname(output) or '.', exist_ok=True)
 
-        actual_total = EFS_PARTITION_START + builder.fs_size
+        actual_total = EFS_PARTITION_START + builder.image_blocks
         with open(output, 'wb') as out:
             vh = build_volume_header(actual_total, EFS_PARTITION_START)
             out.write(vh)
