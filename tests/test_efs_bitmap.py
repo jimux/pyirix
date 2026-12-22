@@ -97,8 +97,18 @@ def test_wrong_bitmap_is_refused_then_rebuilt(tmp_path):
         assert not repair.check_efs(f).ok
         f.seek(0)
         before = f.read()
-        with pytest.raises(ops.EFSError, match="bitmap is wrong"):
-            ops.create_file(f, 0, sb, "/x", bytes(512 * (sb["fs_tfree"] - 40)))
+        # The largest file that the wrong bitmap has room for must meet a block
+        # of another file.
+        room = len(_irix_free(f, sb) - _inode_blocks(sb))
+        for blocks in range(room, 0, -1):
+            try:
+                ops.create_file(f, 0, sb, "/x", bytes(512 * blocks))
+            except ops.EFSNoSpaceError:
+                continue                         # no room for its extent table
+            except ops.EFSError as exc:
+                assert "bitmap is wrong" in str(exc)
+                break
+            pytest.fail("wrote over a block of another file, or missed it")
         f.seek(0)
         assert f.read() == before
         assert repair.rebuild_bitmap(f, 0, dry_run=False)['changed']
@@ -205,3 +215,27 @@ def test_mkdir(tmp_path):
                 ops.mkdir(f, 0, sb, bad)
             f.seek(0)
             assert f.read() == before
+
+
+def test_superblock_as_irix_mkfs_writes_it(tmp_path):
+    """fsck of IRIX 6.5.5 refuses fs_bmblock 2; eight IRIX disks have 0, and
+    the superblock copy in the last block of the partition, outside fs_size."""
+    p = str(tmp_path / "disk")
+    mkfs_efs(p, files={"/a": b"a" * 5000}, size_blocks=9000)
+    with open(p, "rb") as f:
+        head = f.read(512)
+        blocks, first = struct.unpack_from(">ii", head, 312 + 7 * 12)
+        f.seek(first * 512 + 512)
+        block = f.read(512)
+        size, firstcg, cgfsize = struct.unpack_from(">3i", block)
+        ncg, = struct.unpack_from(">h", block, 18)
+        bmsize, = struct.unpack_from(">i", block, 44)
+        bmblock, replica = struct.unpack_from(">2i", block, 56)
+        assert bmblock == 0
+        assert replica == blocks - 1 and size <= replica
+        assert size == firstcg + ncg * cgfsize and bmsize == (size + 7) // 8
+        assert blocks <= 9000
+        f.seek((first + replica) * 512)
+        assert f.read(512)[:92] == block[:92]
+        f.seek(0, 2)
+        assert f.tell() == (first + blocks) * 512

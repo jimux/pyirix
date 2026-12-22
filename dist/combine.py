@@ -809,7 +809,7 @@ def cmd_build(args):
         os.makedirs(os.path.dirname(output_path) or '.', exist_ok=True)
 
         # Use actual EFS fs_size (= firstcg + cgfsize * ncg)
-        actual_total = EFS_PARTITION_START + builder.fs_size
+        actual_total = EFS_PARTITION_START + builder.image_blocks
 
         with open(output_path, 'wb') as out:
             # Write volume header at sector 0

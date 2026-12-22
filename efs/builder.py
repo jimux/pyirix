@@ -575,8 +575,9 @@ class EFSImageBuilder:
         self.firstcg = 2 + self.bitmap_blocks
 
         # CG size: inode blocks + data blocks
-        # Distribute remaining blocks evenly across CGs
-        remaining = self.total_blocks - self.firstcg
+        # Distribute remaining blocks evenly across CGs; one block behind them
+        # is for the superblock copy.
+        remaining = self.total_blocks - self.firstcg - 1
         self.cgfsize = remaining // self.ncg
 
         # Ensure cgfsize > cgisize
@@ -585,6 +586,11 @@ class EFSImageBuilder:
 
         # fs_size must exactly equal firstcg + cgfsize * ncg (EFS_MAGIC rule)
         self.fs_size = self.firstcg + self.cgfsize * self.ncg
+
+    @property
+    def image_blocks(self):
+        """Blocks of the partition: the file system and the superblock copy."""
+        return self.fs_size + 1
 
     def _inode_to_bb(self, ino):
         """Convert inode number to basic block number."""
@@ -597,10 +603,9 @@ class EFSImageBuilder:
         """Allocate *num_blocks* data blocks in runs of at most *max_run*.
 
         Walks the cylinder groups in order, skipping each CG's inode blocks,
-        and STOPS AT THE END OF THE VOLUME: the last block (``fs_size - 1``) is
-        the revolving superblock, which ``build`` writes after the file data, so
-        a file placed there reads back with the superblock's bytes; anything
-        past ``fs_size`` is outside the filesystem entirely.  Both used to be
+        and STOPS AT THE END OF THE VOLUME.  Older versions kept the superblock
+        copy in the last block (``fs_size - 1``), so that block still gets no
+        file; anything past ``fs_size`` is outside the filesystem entirely.  Both used to be
         handed out silently when the volume was sized too small (measured on
         the real Foundation 1 tree: ``x_eoe.sw64`` got blocks 1,079,087..1,079,376
         of a 1,079,232-block volume).  Running out is an error, not an
@@ -609,7 +614,7 @@ class EFSImageBuilder:
         if num_blocks == 0:
             return []
 
-        # The revolving superblock lives in the volume's last block.
+        # See above: no file in the last block.
         usable_end = self.fs_size - 1
 
         extents = []
@@ -995,12 +1000,6 @@ class EFSImageBuilder:
                     for b in range(bn, bn + nblocks):
                         take(b)
 
-            # Mark the revolving superblock (fs_size - 1) as allocated: it is
-            # not file data, and a later writer that trusts this bitmap must
-            # never put a file there (the live allocator in
-            # pyirix.efs.operations allocates from this bitmap).
-            take(self.fs_size - 1)
-
             # Count free DATA blocks (only data areas, not inode/metadata)
             free_blocks = 0
             for cg in range(self.ncg):
@@ -1015,8 +1014,8 @@ class EFSImageBuilder:
             f.seek(self.bitmap_start * EFS_BLOCK_SIZE)
             f.write(padded[:self.bitmap_blocks * EFS_BLOCK_SIZE])
 
-            # replsb at end of filesystem
-            replsb = self.fs_size - 1
+            # The copy goes behind the file system, as mkfs_efs of IRIX puts it.
+            replsb = self.fs_size
 
             # Write superblock
             sb_data = pack_superblock(
@@ -1028,7 +1027,9 @@ class EFSImageBuilder:
                 bmsize=bm_bytes,
                 tfree=free_blocks,
                 tinode=free_inodes,
-                bmblock=self.bitmap_start,
+                # 0 = the bitmap is at block 2.  Another value means a grown file
+                # system with its bitmap at the end; fsck refuses a 2 here.
+                bmblock=0,
                 replsb=replsb,
             )
             f.seek(sb_offset)
@@ -1038,8 +1039,8 @@ class EFSImageBuilder:
             f.seek(replsb * EFS_BLOCK_SIZE)
             f.write(sb_data)
 
-            # Extend file to full fs_size
-            f.seek(self.fs_size * EFS_BLOCK_SIZE - 1)
+            # Fill up the last block
+            f.seek(self.image_blocks * EFS_BLOCK_SIZE - 1)
             f.write(b'\x00')
 
         total_data = (self.cgfsize - self.cgisize) * self.ncg
@@ -1340,13 +1341,13 @@ def _estimate_efs_blocks(files, symlinks, dirs):
     data += tables
 
     # Solve for a total that leaves `data` in the CG data areas plus the
-    # reserved last block, with the bitmap and inode blocks paid for.  The
+    # reserved last block and the superblock copy, with the bitmap and inode blocks paid for.  The
     # bitmap grows with the total, so iterate to a fixed point.
-    total = data + 1 + ncg * cgisize + 2 + 256
+    total = data + 2 + ncg * cgisize + 2 + 256
     for _ in range(16):
         bitmap_blocks = (((total + 7) // 8) + EFS_BLOCK_SIZE - 1) // EFS_BLOCK_SIZE
         firstcg = 2 + bitmap_blocks
-        need = data + 1 + ncg * cgisize + firstcg
+        need = data + 2 + ncg * cgisize + firstcg
         if need <= total:
             break
         total = need
@@ -1427,7 +1428,7 @@ def mkfs_efs(output_path, files=None, symlinks=None, dirs=None,
     try:
         with (contextlib.redirect_stdout(sink) if quiet else contextlib.nullcontext()):
             b.build(tmp)
-        actual_total = efs_start_sector + b.fs_size
+        actual_total = efs_start_sector + b.image_blocks
         if vd_entries is None:
             vd_entries = [{'name': 'sgilabel', 'lbn': 0, 'nbytes': VH_SIZE,
                            'data': None}]
