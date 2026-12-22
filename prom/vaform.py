@@ -137,10 +137,11 @@ def decode_addr_chain(words: Sequence[int]) -> Optional[int]:
     * ``lui rt, imm``         -> ``imm << 16``
     * ``daddiu/addiu rt, rt, imm`` -> ``+ imm`` (signed)
     * ``ori rt, rt, imm``     -> ``| imm``
-    * ``dsll rt, rt, sa``     -> ``<< sa``
+    * ``dsll/dsll32 rt, rt, sa`` -> ``<< sa`` / ``<< sa + 32``
 
-    Returns the final value, or ``None`` as soon as a step does not fit the
-    pattern (an unknown step ends the fold -- never a partial guess).
+    A second ``lui`` starts a new chain and ends this one.  Returns the final
+    value, or ``None`` when a step does not fit the pattern (never a partial
+    guess).
     """
     if not words:
         return None
@@ -155,12 +156,14 @@ def decode_addr_chain(words: Sequence[int]) -> Optional[int]:
             break
         if _op(w) == 0x0D and _rs(w) == reg and _rt(w) == reg:
             val |= w & 0xFFFF
-        elif op in (0x09, 0x19, 0x24, 0x25) and _rs(w) == reg and _rt(w) == reg:
+        elif op in (0x09, 0x19) and _rs(w) == reg and _rt(w) == reg:
             val = (val + _imm(w)) & 0xFFFFFFFFFFFFFFFF
         elif op == 0 and _fn(w) == 0x38 and _rd(w) == reg and _rt(w) == reg:
             val = (val << _sa(w)) & 0xFFFFFFFFFFFFFFFF
+        elif op == 0 and _fn(w) == 0x3C and _rd(w) == reg and _rt(w) == reg:
+            val = (val << (_sa(w) + 32)) & 0xFFFFFFFFFFFFFFFF
         else:
-            break
+            return None
     return val
 
 

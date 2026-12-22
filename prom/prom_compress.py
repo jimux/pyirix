@@ -203,7 +203,7 @@ def lzw_decompress(data: bytes) -> bytes:
 
     fin = oldcode = getcode()
     if oldcode < 0:
-        return b""
+        raise DecompressError("LZW stream holds no codes")
     if fin > 255:
         raise DecompressError("LZW first code {} is not a literal".format(fin))
     out.append(fin)
