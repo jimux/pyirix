@@ -14,12 +14,12 @@ import struct
 
 from pyirix.xfs.constants import (
     XFS_SB_MAGIC, XFS_AGF_MAGIC, XFS_AGI_MAGIC,
-    XFS_SB_VERSION_OKSASHBITS, S_IFMT, S_IFDIR,
+    XFS_SB_VERSION_OKSASHBITS, S_IFMT, S_IFDIR, XFS_AGFL_SIZE, XFSError,
 )
 from pyirix.xfs.ondisk import parse_superblock
 from pyirix.xfs.superblock import read_superblock, write_superblock, sash_compatible, zero_log
-from pyirix.xfs.alloc import read_agf
-from pyirix.xfs.ialloc import read_agi
+from pyirix.xfs.alloc import read_agf, write_agf, read_free_list, FreeSpace
+from pyirix.xfs.ialloc import read_agi, _load_inobt
 from pyirix.xfs.inode import read_inode, get_extents
 
 
@@ -116,6 +116,8 @@ def check_xfs(f, part_offset):
         r.add('FAIL', 'ag_headers', f"corrupt AG headers: {bad_ag}")
     else:
         r.add('PASS', 'ag_headers', f"all {sb['sb_agcount']} AG header(s) valid")
+
+    _check_ag_trees(f, part_offset, sb, r, {agno for agno, _what in bad_ag})
 
     # Root inode
     root = read_inode(f, part_offset, sb, sb['sb_rootino'])
@@ -309,6 +311,69 @@ def _check_directory_tree(f, part_offset, sb, r):
              "" if not full_dirs else
              "; %d at single-block capacity (new entries will be refused)"
              % full_dirs))
+
+
+def _check_ag_trees(f, part_offset, sb, r, skip):
+    """Free list, free-space trees and inode tree of every AG."""
+    lists, trees = [], []
+    for agno in range(sb['sb_agcount']):
+        if agno in skip:
+            continue
+        agf = read_agf(f, part_offset, sb, agno)
+        _slots, blocks, problem = read_free_list(f, part_offset, sb, agno, agf)
+        if problem:
+            lists.append(f"AG{agno}: {problem}")
+        try:
+            space = FreeSpace(f, part_offset, sb, agno)
+            for b in blocks if not problem else ():
+                space.give(b, 1)               # raises if it is free as well
+            agi, recs, _blocks = _load_inobt(f, part_offset, sb, agno)
+            free = sum(x['ir_freecount'] for x in recs)
+            if agi['agi_freecount'] != free or agi['agi_count'] != 64 * len(recs) \
+                    or any(bin(x['ir_free']).count('1') != x['ir_freecount']
+                           for x in recs):
+                trees.append(f"AG{agno}: inode counts do not agree")
+        except XFSError as exc:
+            trees.append(str(exc))
+    r.add('FAIL' if lists else 'PASS', 'free_list',
+          '; '.join(lists[:4]) or "AG free lists are good")
+    r.add('FAIL' if trees else 'PASS', 'ag_trees',
+          '; '.join(trees[:4]) or "free-space and inode trees agree with their counts")
+
+
+def repair_free_list(f, part_offset, dry_run=True):
+    """Repair the free lists of file systems made by older pyirix versions.
+
+    Its mkfs marked the empty list as first 0, last 0 (must be last 127).  IRIX
+    then filled slots 1, 2, ... and slot 0 counts as the first block although
+    nothing was ever written there.  Only exactly that state is changed.
+    """
+    sb = read_superblock(f, part_offset)
+    if sb is None:
+        return {'changed': False, 'reason': 'no readable superblock'}
+    fixed, other = [], []
+    for agno in range(sb['sb_agcount']):
+        agf = read_agf(f, part_offset, sb, agno)
+        if agf is None:
+            other.append(f"AG{agno}: no AGF")
+            continue
+        _slots, _blocks, problem = read_free_list(f, part_offset, sb, agno, agf)
+        if not problem:
+            continue
+        if agf['agf_flcount'] == 0:
+            agf['agf_flfirst'], agf['agf_fllast'] = 0, XFS_AGFL_SIZE - 1
+        elif agf['agf_flfirst'] == 0 and agf['agf_fllast'] == agf['agf_flcount']:
+            agf['agf_flfirst'] = 1
+        if read_free_list(f, part_offset, sb, agno, agf)[2]:
+            other.append(f"AG{agno}: {problem}")
+            continue
+        fixed.append(agno)
+        if not dry_run:
+            write_agf(f, part_offset, sb, agno, agf)
+    reason = f"free list start corrected in AGs {fixed}" if fixed else 'nothing to do'
+    if other:
+        reason += f"; not repaired: {'; '.join(other)}"
+    return {'changed': bool(fixed) and not dry_run, 'reason': reason}
 
 
 def find_secondary_superblock(f, part_offset, max_scan_bytes=64 * 1024 * 1024):

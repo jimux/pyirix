@@ -10,7 +10,7 @@ import struct
 from pyirix.xfs.constants import (
     XFS_AGI_MAGIC, XFS_IBT_MAGIC,
     XFS_INODES_PER_CHUNK, XFS_INOBT_REC_SIZE, XFS_INOBT_KEY_SIZE,
-    XFS_INOBT_ALL_FREE,
+    XFS_INOBT_ALL_FREE, XFS_SB_VERSION_ALIGNBIT,
     XFS_AGI_DADDR, SECTOR_SIZE, NULLAGBLOCK,
     XFSCorruptionError, XFSNoSpaceError,
 )
@@ -20,6 +20,8 @@ from pyirix.xfs.ondisk import (
     agino_to_ino,
 )
 from pyirix.xfs.btree import BTreeCursor
+from pyirix.xfs.agtree import read_tree, write_tree, blocks_needed
+from pyirix.xfs.alloc import FreeSpace, alloc_block, alloc_block_at, free_block
 
 
 def read_agi(f, part_offset, sb, agno):
@@ -68,113 +70,92 @@ def _inobt_cursor(f, part_offset, sb, agno, agi):
     )
 
 
-def alloc_inode(f, part_offset, sb):
-    """Allocate a free inode.
+def _load_inobt(f, part_offset, sb, agno):
+    """Return (agi, records, tree blocks) of one AG, or None without an AGI."""
+    agi = read_agi(f, part_offset, sb, agno)
+    if agi is None:
+        return None
+    raw, blocks = read_tree(f, part_offset, sb, agno, agi['agi_root'],
+                            XFS_IBT_MAGIC, XFS_INOBT_REC_SIZE, XFS_INOBT_KEY_SIZE)
+    recs = [parse_inobt_rec(r) for r in raw]
+    if any(a['ir_startino'] + XFS_INODES_PER_CHUNK > b['ir_startino']
+           for a, b in zip(recs, recs[1:])):
+        raise XFSCorruptionError(f"AG{agno}: inobt out of order")
+    return agi, recs, blocks
 
-    Searches all AGs for a chunk with free inodes.
+
+def _store_inobt(f, part_offset, sb, agno, agi, recs, blocks):
+    """Write the inobt and the AGI, with counters taken from the records."""
+    need = blocks_needed(sb, len(recs), XFS_INOBT_REC_SIZE, XFS_INOBT_KEY_SIZE)
+    while len(blocks) < need:
+        blocks.append(alloc_block(f, part_offset, sb, 1, agno=agno)[1])
+    root, levels = write_tree(
+        f, part_offset, sb, agno, blocks[:need],
+        [pack_inobt_rec_full(r) for r in recs], XFS_IBT_MAGIC,
+        XFS_INOBT_REC_SIZE, XFS_INOBT_KEY_SIZE)
+    for block in blocks[need:]:
+        free_block(f, part_offset, sb, agno, block, 1)
+    count = len(recs) * XFS_INODES_PER_CHUNK
+    free = sum(r['ir_freecount'] for r in recs)
+    sb['sb_icount'] += count - agi['agi_count']
+    sb['sb_ifree'] += free - agi['agi_freecount']
+    agi.update(agi_root=root, agi_level=levels, agi_count=count,
+               agi_freecount=free)
+    write_agi(f, part_offset, sb, agno, agi)
+
+
+def alloc_inode(f, part_offset, sb):
+    """Allocate a free inode, making a new chunk when there is none.
+
     Returns the full inode number, or raises XFSNoSpaceError.
     """
-    agcount = sb['sb_agcount']
-
-    for agno in range(agcount):
-        agi = read_agi(f, part_offset, sb, agno)
-        if agi is None:
-            continue
-
-        if agi['agi_freecount'] == 0:
-            continue
-
-        # Walk the inobt looking for a chunk with free inodes
-        cur = _inobt_cursor(f, part_offset, sb, agno, agi)
-
-        for rec_data in cur.walk_all():
-            rec = parse_inobt_rec(rec_data)
-            if rec['ir_freecount'] <= 0:
+    for make_chunk in (False, True):
+        for agno in range(sb['sb_agcount']):
+            agi = read_agi(f, part_offset, sb, agno)
+            if agi is None or (not make_chunk and agi['agi_freecount'] == 0):
                 continue
-
-            # Find a free bit in ir_free
-            free_mask = rec['ir_free']
-            for bit in range(XFS_INODES_PER_CHUNK):
-                if free_mask & (1 << bit):
-                    # Found free inode
-                    agino = rec['ir_startino'] + bit
-
-                    # Clear the bit (mark as allocated)
-                    rec['ir_free'] &= ~(1 << bit)
-                    rec['ir_freecount'] -= 1
-
-                    # Update the record in the B+tree
-                    _update_inobt_rec(f, part_offset, sb, agno, agi, rec)
-
-                    # Update AGI
-                    agi['agi_freecount'] -= 1
-                    agi['agi_newino'] = agino
-                    write_agi(f, part_offset, sb, agno, agi)
-
-                    # Update superblock
-                    sb['sb_ifree'] -= 1
-
-                    # Zero the on-disk inode
-                    _zero_inode(f, part_offset, sb, agno, agino)
-
-                    return agino_to_ino(sb, agno, agino)
-
-    # No free inodes in any existing chunk — allocate a new chunk
-    return _alloc_new_chunk(f, part_offset, sb)
+            if make_chunk and not _alloc_new_chunk(f, part_offset, sb, agno):
+                continue
+            agi, recs, blocks = _load_inobt(f, part_offset, sb, agno)
+            rec = next((r for r in recs if r['ir_freecount'] > 0), None)
+            if rec is None:
+                raise XFSCorruptionError(
+                    f"AG{agno}: agi_freecount {agi['agi_freecount']}, but no "
+                    f"chunk has a free inode")
+            low = rec['ir_free'] & -rec['ir_free']
+            if low == 0:
+                raise XFSCorruptionError(f"AG{agno}: bad inobt record")
+            rec['ir_free'] ^= low
+            rec['ir_freecount'] -= 1
+            agino = rec['ir_startino'] + low.bit_length() - 1
+            agi['agi_newino'] = rec['ir_startino']
+            _store_inobt(f, part_offset, sb, agno, agi, recs, blocks)
+            _zero_inode(f, part_offset, sb, agno, agino)
+            return agino_to_ino(sb, agno, agino)
+    raise XFSNoSpaceError("No space for new inode chunk in any AG")
 
 
 def free_inode(f, part_offset, sb, ino):
-    """Free an inode back to its AG.
-
-    Sets the bit in ir_free, updates counters, zeros the on-disk inode.
-    """
+    """Free an inode back to its AG and give it the on-disk form of a free one."""
     from pyirix.xfs.ondisk import ino_to_agno, ino_to_agino
 
-    agno = ino_to_agno(sb, ino)
-    agino = ino_to_agino(sb, ino)
-
-    agi = read_agi(f, part_offset, sb, agno)
-    if agi is None:
+    agno, agino = ino_to_agno(sb, ino), ino_to_agino(sb, ino)
+    loaded = _load_inobt(f, part_offset, sb, agno)
+    if loaded is None:
         raise XFSCorruptionError(f"Cannot read AGI for AG {agno}")
-
-    # Find the chunk containing this inode
-    chunk_start = (agino // XFS_INODES_PER_CHUNK) * XFS_INODES_PER_CHUNK
-    bit = agino - chunk_start
-
-    cur = _inobt_cursor(f, part_offset, sb, agno, agi)
-    if not cur.lookup_eq(struct.pack('>I', chunk_start)):
-        raise XFSCorruptionError(f"Inobt record not found for chunk {chunk_start}")
-
-    rec_data = cur.get_rec()
-    rec = parse_inobt_rec(rec_data)
-
-    if rec['ir_free'] & (1 << bit):
+    agi, recs, blocks = loaded
+    # A chunk may start on any block, not only at a multiple of 64 inodes.
+    rec = next((r for r in recs if
+                0 <= agino - r['ir_startino'] < XFS_INODES_PER_CHUNK), None)
+    if rec is None:
+        raise XFSCorruptionError(f"Inode {ino} is in no chunk")
+    bit = 1 << (agino - rec['ir_startino'])
+    if rec['ir_free'] & bit:
         raise XFSCorruptionError(f"Inode {ino} is already free")
-
-    # Set the bit
-    rec['ir_free'] |= (1 << bit)
+    rec['ir_free'] |= bit
     rec['ir_freecount'] += 1
-
-    # Update record
-    _update_inobt_rec(f, part_offset, sb, agno, agi, rec)
-
-    # Update AGI
-    agi['agi_freecount'] += 1
-    write_agi(f, part_offset, sb, agno, agi)
-
-    # Update superblock
-    sb['sb_ifree'] += 1
-
-    # Zero the on-disk inode
+    _store_inobt(f, part_offset, sb, agno, agi, recs, blocks)
     _zero_inode(f, part_offset, sb, agno, agino)
-
-
-def _update_inobt_rec(f, part_offset, sb, agno, agi, rec):
-    """Update an inobt record by finding and replacing it."""
-    cur = _inobt_cursor(f, part_offset, sb, agno, agi)
-    if cur.lookup_eq(struct.pack('>I', rec['ir_startino'])):
-        new_rec = pack_inobt_rec_full(rec)
-        cur.update_rec(new_rec)
 
 
 def free_inode_bytes(sb):
@@ -215,121 +196,39 @@ def _zero_inode(f, part_offset, sb, agno, agino):
     f.flush()
 
 
-def _chunk_candidate_even(f, part_offset, sb, agno, chunk_blocks):
-    """Would ``alloc_block``'s candidate in this AG land on an even block?
+def _alloc_new_chunk(f, part_offset, sb, agno):
+    """Make 64 more free inodes in one AG.  False when it has no room.
 
-    This exists so the caller can DECIDE before allocating: the previous code
-    allocated first and then ``continue``d on an odd candidate, but by then the
-    extent was already removed from the free trees and ``agf_freeblks``
-    decremented, so every rejected candidate leaked its blocks into no btree at
-    all (measured on the O2 furniture injection: AG1 lost blocks 2825-2828, AG2
-    lost 1267-1270, both orphaned).
-
-    The prediction must be the allocator's REAL choice, so it calls the shared
-    ``alloc.select_free_extent`` -- the single best-fit rule (prefer
-    count+1/shrink, fall back to exact fit) -- rather than re-deriving it.
-    An earlier probe used only ``lookup_ge(count)``; when a larger extent
-    existed, ``alloc_block`` picked a different, possibly odd, record and the
-    old assertion fired after the extent was already spent.
+    The chunk starts on the boundary the superblock asks for; without one, on
+    an even block if possible (IRIX 6.5 disks have only those when the
+    alignment bit is set), else on any.
     """
-    from pyirix.xfs.alloc import read_agf, select_free_extent
+    inodesize, blocksize = sb['sb_inodesize'], sb['sb_blocksize']
+    per_block = blocksize // inodesize
+    nblocks = max(1, XFS_INODES_PER_CHUNK // per_block)
 
-    agf = read_agf(f, part_offset, sb, agno)
-    if agf is None or agf['agf_freeblks'] < chunk_blocks:
+    space = FreeSpace(f, part_offset, sb, agno)
+    want = sb['sb_inoalignmt'] if sb['sb_versionnum'] & XFS_SB_VERSION_ALIGNBIT \
+        else 0
+    for align in (want,) if want > 1 else (2, 1):
+        fits = [(have, start + -start % align) for start, have in space.extents
+                if have >= nblocks + -start % align]
+        if fits:
+            break
+    else:
         return False
+    agbno = min(fits)[1]
+    alloc_block_at(f, part_offset, sb, agno, agbno, nblocks)
 
-    chosen = select_free_extent(f, part_offset, sb, agno, agf, chunk_blocks)
-    if chosen is None:
-        return False
-    start, _count = chosen
-    return start % 2 == 0
+    # IRIX checks the magic of free inodes too, so do not write zeros.
+    f.seek(part_offset + (agno * sb['sb_agblocks'] + agbno) * blocksize)
+    f.write(free_inode_bytes(sb) * (nblocks * per_block))
 
-
-def _alloc_new_chunk(f, part_offset, sb):
-    """Allocate a new 64-inode chunk when all existing chunks are full.
-
-    Each chunk needs inode_chunk_blocks consecutive blocks.
-    For 4KB blocks with 256B inodes: 64 * 256 / 4096 = 4 blocks.
-    """
-    from pyirix.xfs.alloc import alloc_block
-
-    inodesize = sb['sb_inodesize']
-    blocksize = sb['sb_blocksize']
-    inodes_per_block = blocksize // inodesize
-    chunk_blocks = XFS_INODES_PER_CHUNK // inodes_per_block
-
-    agcount = sb['sb_agcount']
-
-    for agno in range(agcount):
-        # An inode chunk must start on a 32-inode boundary, i.e. an EVEN block
-        # number when a chunk spans 4 blocks at 16 inodes/block.  Measured
-        # against the golden: across all 178 chunks in all 8 AGs the chunk
-        # start block is only ever agbno % 4 == 0 (94x) or == 2 (84x) --
-        # residues 1 and 3 never occur.  An earlier attempt to require
-        # % 4 == 0 was wrong (the golden has 84 chunks at residue 2).
-        #
-        # Decide BEFORE allocating.  The previous form allocated first and
-        # then `continue`d on an odd candidate -- but `alloc_block` has by then
-        # already removed the extent from the bnobt/cntbt and decremented
-        # agf_freeblks, and nothing frees it on the way out, so the blocks
-        # leaked into no btree at all (measured: AG1 blk 2825-2828 and AG2 blk
-        # 1267-1270 orphaned by the O2 furniture injection).  The old `agbno +=
-        # 1` alignment branch was additionally dead code: its guard tested
-        # `1 + chunk_blocks > count`, and `alloc_block` returns `count` equal
-        # to the requested count, so the guard was always true for the 4-block
-        # chunk and the branch never ran.
-        #
-        # `_chunk_candidate_even` and `alloc_block` now share one candidate
-        # rule (alloc.select_free_extent), so the prediction is exact and the
-        # former `assert agbno % 2 == 0` -- which fired only AFTER the extent
-        # was already spent -- is unreachable and has been removed.
-        if not _chunk_candidate_even(f, part_offset, sb, agno, chunk_blocks):
-            continue
-
-        try:
-            ag, agbno, count = alloc_block(f, part_offset, sb, chunk_blocks, agno=agno)
-        except XFSNoSpaceError:
-            continue
-
-        # Initialise the allocated chunk.  Do NOT write zeros: every slot gets
-        # the free-inode form ("IN" magic, NULLAGINO), because IRIX validates
-        # inode magic across the inobt at mount.  The first inode is then
-        # allocated normally by the caller.
-        ag_offset = part_offset + ag * sb['sb_agblocks'] * blocksize
-        disk_off = ag_offset + agbno * blocksize
-        f.seek(disk_off)
-        f.write(free_inode_bytes(sb) * (chunk_blocks * blocksize // inodesize))
-        f.flush()
-
-        # Create inobt record — all 64 inodes free except the first one we'll allocate
-        startino = agbno * inodes_per_block  # AG-relative inode number
-        rec = {
-            'ir_startino': startino,
-            'ir_freecount': XFS_INODES_PER_CHUNK - 1,
-            'ir_free': XFS_INOBT_ALL_FREE & ~1,  # bit 0 = allocated
-        }
-
-        # Insert into inobt
-        agi = read_agi(f, part_offset, sb, agno)
-        cur = _inobt_cursor(f, part_offset, sb, agno, agi)
-
-        def _btree_alloc(ag_num):
-            raise XFSNoSpaceError("B+tree split during inode alloc — not implemented")
-
-        rec_data = pack_inobt_rec_full(rec)
-        cur.lookup_ge(struct.pack('>I', startino))
-        cur.insert_rec(rec_data, alloc_fn=_btree_alloc)
-
-        # Update AGI
-        agi['agi_count'] += XFS_INODES_PER_CHUNK
-        agi['agi_freecount'] += XFS_INODES_PER_CHUNK - 1
-        agi['agi_newino'] = startino
-        write_agi(f, part_offset, sb, agno, agi)
-
-        # Update superblock
-        sb['sb_icount'] += XFS_INODES_PER_CHUNK
-        sb['sb_ifree'] += XFS_INODES_PER_CHUNK - 1
-
-        return agino_to_ino(sb, agno, startino)
-
-    raise XFSNoSpaceError("No space for new inode chunk in any AG")
+    agi, recs, blocks = _load_inobt(f, part_offset, sb, agno)
+    recs += [{'ir_startino': agbno * per_block + i,
+              'ir_freecount': XFS_INODES_PER_CHUNK,
+              'ir_free': XFS_INOBT_ALL_FREE}
+             for i in range(0, nblocks * per_block, XFS_INODES_PER_CHUNK)]
+    recs.sort(key=lambda r: r['ir_startino'])
+    _store_inobt(f, part_offset, sb, agno, agi, recs, blocks)
+    return True

@@ -31,7 +31,7 @@ from pyirix.xfs.constants import (
     XFS_SB_MAGIC, XFS_DINODE_MAGIC, XFS_AGF_MAGIC, XFS_AGI_MAGIC,
     XFS_ABTB_MAGIC, XFS_ABTC_MAGIC, XFS_IBT_MAGIC,
     XFS_DINODE_FMT_LOCAL, XFS_DINODE_FMT_EXTENTS,
-    NULLAGBLOCK,
+    NULLAGBLOCK, XFS_AGFL_SIZE,
     S_IFDIR, S_IFREG,
     VHMAGIC,
 )
@@ -200,7 +200,9 @@ def make_xfs_image(size_mb=16, blocksize=4096, agcount=1, versionnum=0x0004,
             'agf_seqno': agno, 'agf_length': agblocks,
             'agf_bno_root': 1, 'agf_cnt_root': 2,
             'agf_spare0': 0, 'agf_bno_level': 1, 'agf_cnt_level': 1,
-            'agf_spare1': 0, 'agf_flfirst': 0, 'agf_fllast': 0,
+            # empty free list: IRIX puts the first block at fllast + 1, and
+            # takes the first one from flfirst
+            'agf_spare1': 0, 'agf_flfirst': 0, 'agf_fllast': XFS_AGFL_SIZE - 1,
             'agf_flcount': 0, 'agf_freeblks': free[1], 'agf_longest': free[1],
         }
         put(0, agno, pack_agf(agf), sector=1)
