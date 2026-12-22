@@ -6,6 +6,7 @@ import pytest
 from pyirix.xfs import discard_pending_log, log_state, operations as ops, repair
 from pyirix.xfs.log import XFSLogNotEmptyError
 from pyirix.xfs.ondisk import fsblock_to_offset
+from pyirix.xfs.superblock import read_superblock
 from test_xfs_space import make  # noqa: F401  (fixture)
 
 
@@ -83,3 +84,31 @@ def test_unreadable_log_counts_as_pending(make):  # noqa: F811
     with pytest.raises(XFSLogNotEmptyError):
         ops.create_file(f, 0, sb, "/a", b"1")
     assert "cannot be read" in discard_pending_log(f, 0, sb)
+
+
+def test_repairs_wait_until_the_log_is_empty(make):  # noqa: F811
+    """IRIX could replay the old header over the repaired one."""
+    f, sb = make()
+    ops.create_file(f, 0, sb, "/a", b"1")
+    for ag in range(sb["sb_agcount"]):           # as the old mkfs and IRIX left it
+        f.seek(ag * sb["sb_agblocks"] * sb["sb_blocksize"] + 512 + 40)
+        f.write(struct.pack(">3I", 0, 0, 0))
+    f.seek(100)
+    version, = struct.unpack(">H", f.read(2))
+    f.seek(100)
+    f.write(struct.pack(">H", version | 0x4000))
+    _put(f, sb, 100, 5, 5 << 32 | 100, _trans(3))
+    f.seek(0)
+    before = f.read()
+    with pytest.raises(XFSLogNotEmptyError):
+        repair.repair_free_list(f, 0, dry_run=False)
+    with pytest.raises(XFSLogNotEmptyError):
+        repair.repair_version_bits(f, 0, dry_run=False)
+    _report, actions = repair.repair_xfs(f, 0, dry_run=False)
+    assert [a["changed"] for _name, a in actions] == [False]
+    assert "boot IRIX" in actions[0][1]["reason"]
+    f.seek(0)
+    assert f.read() == before
+    discard_pending_log(f, 0, read_superblock(f, 0))
+    assert repair.repair_free_list(f, 0, dry_run=False)["changed"]
+    assert repair.repair_version_bits(f, 0, dry_run=False)["changed"]
