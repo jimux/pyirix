@@ -44,6 +44,7 @@ whole operation raises EFSNoSpaceError BEFORE any bitmap/data/inode byte is
 written to disk (allocation planning happens entirely in memory first).
 """
 
+import functools
 import struct
 import time
 
@@ -56,8 +57,11 @@ from pyirix.efs.reader import (
 )
 from pyirix.efs.builder import (
     pack_extent, pack_inode, build_dir_blocks, EFS_MAX_EXTENT_LENGTH,
+    bit_free as _bit_free, mark_allocated as _mark_allocated,
+    mark_free as _mark_free,
 )
-from pyirix.efs.repair import compute_checksum
+from pyirix.efs.repair import compute_checksum, data_ranges, iter_owned_extents
+from pyirix.staged import StagedFile
 
 
 class EFSError(Exception):
@@ -126,8 +130,9 @@ def _read_raw_dir_entries(f, part_offset, inode):
                 namelen = dirblk[entry_off + 4]
                 if entry_off + 5 + namelen > EFS_BLOCK_SIZE:
                     continue
+                # latin-1 maps every byte to itself and back
                 name = dirblk[entry_off + 5:entry_off + 5 + namelen].decode(
-                    'ascii', errors='replace')
+                    'latin-1')
                 entries.append((name, ino))
     return entries
 
@@ -200,18 +205,6 @@ def _write_bitmap(f, part_offset, sb, bitmap):
     f.write(bytes(bitmap))
 
 
-def _bit_free(bitmap, block_num):
-    return bool(bitmap[block_num // 8] & (1 << (7 - (block_num % 8))))
-
-
-def _mark_allocated(bitmap, block_num):
-    bitmap[block_num // 8] &= ~(1 << (7 - (block_num % 8)))
-
-
-def _mark_free(bitmap, block_num):
-    bitmap[block_num // 8] |= (1 << (7 - (block_num % 8)))
-
-
 def _free_extents(bitmap, extents):
     """extents: iterable of (bn, length). Marks every block in them free
     again (used when overwriting/extending discards old blocks)."""
@@ -220,25 +213,54 @@ def _free_extents(bitmap, extents):
             _mark_free(bitmap, b)
 
 
-def _find_free_runs(bitmap, fs_size):
-    """Every maximal run of free blocks in `bitmap`, as (start, length),
-    in ascending block-number order. A single pass over the whole
-    filesystem, so it sees free space in every cylinder group, not just
-    whatever's near block 0."""
+def _find_free_runs(bitmap, sb):
+    """Every maximal run of free data blocks, as (start, length), ascending."""
     runs = []
-    b = 0
-    while b < fs_size:
-        if not _bit_free(bitmap, b):
-            b += 1
-            continue
-        start = b
-        while b < fs_size and _bit_free(bitmap, b):
-            b += 1
-        runs.append((start, b - start))
+    limit = len(bitmap) * 8
+    for b, end in data_ranges(sb):
+        end = min(end, limit)
+        while b < end:
+            if not b & 7 and not bitmap[b >> 3]:
+                b += 8                        # eight blocks in use
+                continue
+            if not _bit_free(bitmap, b):
+                b += 1
+                continue
+            start = b
+            while b < end:
+                if not b & 7 and bitmap[b >> 3] == 0xFF:
+                    b += 8
+                elif _bit_free(bitmap, b):
+                    b += 1
+                else:
+                    break
+            b = min(b, end)
+            runs.append((start, b - start))
     return runs
 
 
-def _alloc_blocks(bitmap, fs_size, nblocks, max_run=EFS_MAX_EXTENT_LENGTH):
+def _check_not_owned(f, part_offset, sb, blocks, freed_by=None):
+    """Refuse to write when a block picked from the bitmap is in a file.
+
+    A wrong bitmap is not hypothetical: earlier versions of this module wrote
+    its bits in the wrong order, so images they changed carry one.  *freed_by*
+    is the inode whose own old blocks may be used again.
+    """
+    blocks = set(blocks)
+    if not blocks:
+        return
+    low, high = min(blocks), max(blocks)
+    for ino, bn, length in iter_owned_extents(f, part_offset, sb):
+        if ino == freed_by or bn > high or bn + length <= low:
+            continue
+        if not blocks.isdisjoint(range(bn, bn + length)):
+            raise EFSError(
+                f"free-space bitmap is wrong: some of blocks {bn}.."
+                f"{bn + length - 1} are marked free but belong to inode {ino}. "
+                f"Run fsck in IRIX or pyirix.efs.repair.rebuild_bitmap first")
+
+
+def _alloc_blocks(bitmap, sb, nblocks, max_run=EFS_MAX_EXTENT_LENGTH):
     """Allocate `nblocks` free blocks from `bitmap` (mutated in place).
 
     Finds every free run across the WHOLE filesystem first, then consumes
@@ -262,7 +284,7 @@ def _alloc_blocks(bitmap, fs_size, nblocks, max_run=EFS_MAX_EXTENT_LENGTH):
     if nblocks == 0:
         return []
 
-    runs = _find_free_runs(bitmap, fs_size)
+    runs = _find_free_runs(bitmap, sb)
     total_free = sum(length for _, length in runs)
     if total_free < nblocks:
         raise EFSNoSpaceError(
@@ -336,7 +358,7 @@ def _alloc_inode(f, part_offset, sb):
 # which this reuses the on-disk shape of (not the code, since that class
 # plans a whole-image build rather than allocating from a live bitmap).
 
-def _pack_extents_for_inode(bitmap, fs_size, raw_data_extents):
+def _pack_extents_for_inode(bitmap, sb, raw_data_extents):
     """raw_data_extents: (bn, length) pairs already allocated on `bitmap`,
     in the order they should appear in the file (ascending bn is fine —
     _alloc_blocks returns them in exactly the order they were consumed).
@@ -370,7 +392,7 @@ def _pack_extents_for_inode(bitmap, fs_size, raw_data_extents):
         (len(data_extents) + _EXTENTS_PER_INDIRECT_BLOCK - 1)
         // _EXTENTS_PER_INDIRECT_BLOCK)
 
-    indirect_raw = _alloc_blocks(bitmap, fs_size, indirect_blocks_needed,
+    indirect_raw = _alloc_blocks(bitmap, sb, indirect_blocks_needed,
                                  max_run=EFS_MAXINDIRBBS)
     if len(indirect_raw) > EFS_MAX_EXTENTS:
         # Free what we just marked for the indirect table before raising —
@@ -404,6 +426,13 @@ def _pack_extents_for_inode(bitmap, fs_size, raw_data_extents):
     return len(data_extents), inode_ext_bytes, indirect_writes
 
 
+def _planned_blocks(raw_extents, indirect_writes):
+    for bn, length in raw_extents:
+        yield from range(bn, bn + length)
+    for bn, chunk in indirect_writes:
+        yield from range(bn, bn + len(chunk) // EFS_BLOCK_SIZE)
+
+
 def _inode_owned_blocks(inode, data_extents):
     """All (bn, length) blocks physically owned by `inode`: its data
     blocks, plus — for an inode using indirect extents — the indirect
@@ -412,7 +441,10 @@ def _inode_owned_blocks(inode, data_extents):
     not data)."""
     owned = [(e['bn'], e['length']) for e in data_extents]
     if inode['numextents'] > EFS_MAX_EXTENTS:
-        owned += [(e['bn'], e['length']) for e in inode['extents']]
+        # Only the first ex_offset of the 12 entries are in use; the others may
+        # hold anything, and freeing them would free blocks of other files.
+        owned += [(e['bn'], e['length'])
+                  for e in inode['extents'][:inode['extents'][0]['offset']]]
     return owned
 
 
@@ -537,7 +569,7 @@ def _add_dir_entry(f, part_offset, sb, parent_ino, name, child_ino):
             raise EFSExistsError(f"Path already exists: {name}")
     entries.append((name, child_ino))
 
-    new_data = build_dir_blocks(entries)
+    new_data = build_dir_blocks([(n.encode('latin-1'), i) for n, i in entries])
     new_blocks = len(new_data) // EFS_BLOCK_SIZE
 
     old_data_extents = get_all_extents(f, part_offset, parent_inode)
@@ -557,14 +589,19 @@ def _add_dir_entry(f, part_offset, sb, parent_ino, name, child_ino):
 
     old_table_blocks = 0
     if parent_inode['numextents'] > EFS_MAX_EXTENTS:
-        old_table_blocks = sum(e['length'] for e in parent_inode['extents'])
+        old_table_blocks = sum(
+            e['length'] for e in
+            parent_inode['extents'][:parent_inode['extents'][0]['offset']])
 
     bitmap = _read_bitmap(f, part_offset, sb)
     _free_extents(bitmap, _inode_owned_blocks(parent_inode, old_data_extents))
 
-    raw_data_extents = _alloc_blocks(bitmap, sb['fs_size'], new_blocks)
+    raw_data_extents = _alloc_blocks(bitmap, sb, new_blocks)
     numextents, ext_bytes, indirect_writes = _pack_extents_for_inode(
-        bitmap, sb['fs_size'], raw_data_extents)
+        bitmap, sb, raw_data_extents)
+    _check_not_owned(f, part_offset, sb,
+                     _planned_blocks(raw_data_extents, indirect_writes),
+                     freed_by=parent_ino)
 
     _write_data_to_extents(f, part_offset, _extents_with_offsets(raw_data_extents),
                            new_data)
@@ -582,8 +619,21 @@ def _add_dir_entry(f, part_offset, sb, parent_ino, name, child_ino):
     return new_total - old_total
 
 
+def _staged(op):
+    """Run *op* on a staged view; the image and *sb* change only on success."""
+    @functools.wraps(op)
+    def run(f, part_offset, sb, *args, **kwargs):
+        staged, work_sb = StagedFile(f), dict(sb)
+        result = op(staged, part_offset, work_sb, *args, **kwargs)
+        staged.commit()
+        sb.update(work_sb)
+        return result
+    return run
+
+
 # ── Public API ────────────────────────────────────────────────────────
 
+@_staged
 def create_file(f, part_offset, sb, path, data, mode=0o100644, uid=0, gid=0):
     """Create a new regular file at `path` with `data`, entirely in
     place: allocates one free inode + free data blocks from the
@@ -595,19 +645,26 @@ def create_file(f, part_offset, sb, path, data, mode=0o100644, uid=0, gid=0):
     the partition.
 
     Returns the new inode number. Raises EFSExistsError /
-    EFSPathError / EFSNoSpaceError -- and on EFSNoSpaceError, nothing has
-    been written to disk yet (allocation is planned in memory first).
+    EFSPathError / EFSNoSpaceError.  On any exception the image is unchanged
+    (see :mod:`pyirix.staged`).
     """
     if resolve_path(f, part_offset, sb, path) is not None:
         raise EFSExistsError(f"Path already exists: {path}")
 
     parent_ino, basename = resolve_parent(f, part_offset, sb, path)
+    try:
+        if not 1 <= len(basename.encode('latin-1')) <= 255:
+            raise EFSPathError(f"name must be 1..255 bytes: {basename!r}")
+    except UnicodeEncodeError as exc:
+        raise EFSPathError(f"name not representable in EFS: {basename!r}") from exc
 
     nblocks = (len(data) + EFS_BLOCK_SIZE - 1) // EFS_BLOCK_SIZE
     bitmap = _read_bitmap(f, part_offset, sb)
-    raw_extents = _alloc_blocks(bitmap, sb['fs_size'], nblocks)
+    raw_extents = _alloc_blocks(bitmap, sb, nblocks)
     numextents, ext_bytes, indirect_writes = _pack_extents_for_inode(
-        bitmap, sb['fs_size'], raw_extents)
+        bitmap, sb, raw_extents)
+    _check_not_owned(f, part_offset, sb,
+                     _planned_blocks(raw_extents, indirect_writes))
     extents = _extents_with_offsets(raw_extents)
     # Persist the bitmap NOW, before _add_dir_entry does its own
     # independent read/allocate/write of the bitmap below — otherwise it
@@ -640,6 +697,7 @@ def create_file(f, part_offset, sb, path, data, mode=0o100644, uid=0, gid=0):
     return new_ino
 
 
+@_staged
 def write_file(f, part_offset, sb, path, data):
     """Overwrite an existing regular file's contents in place: frees its
     old data blocks (and any indirect-table blocks) back to the bitmap,
@@ -661,16 +719,21 @@ def write_file(f, part_offset, sb, path, data):
     old_block_count = sum(length for _, length in old_raw)
     old_table_blocks = 0
     if inode['numextents'] > EFS_MAX_EXTENTS:
-        old_table_blocks = sum(e['length'] for e in inode['extents'])
+        old_table_blocks = sum(
+            e['length'] for e in
+            inode['extents'][:inode['extents'][0]['offset']])
 
     nblocks = (len(data) + EFS_BLOCK_SIZE - 1) // EFS_BLOCK_SIZE
 
     bitmap = _read_bitmap(f, part_offset, sb)
     _free_extents(bitmap, _inode_owned_blocks(inode, old_data_extents))
 
-    raw_extents = _alloc_blocks(bitmap, sb['fs_size'], nblocks)
+    raw_extents = _alloc_blocks(bitmap, sb, nblocks)
     numextents, ext_bytes, indirect_writes = _pack_extents_for_inode(
-        bitmap, sb['fs_size'], raw_extents)
+        bitmap, sb, raw_extents)
+    _check_not_owned(f, part_offset, sb,
+                     _planned_blocks(raw_extents, indirect_writes),
+                     freed_by=ino)
     extents = _extents_with_offsets(raw_extents)
 
     _write_bitmap(f, part_offset, sb, bitmap)

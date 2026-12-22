@@ -60,6 +60,25 @@ def pack_extent(magic, bn, length, offset):
     return struct.pack('>II', word1, word2)
 
 
+# ── Free-space bitmap ────────────────────────────────────────────────
+#
+# One bit per basic block, 1 = free, LEAST significant bit first.  Measured on
+# three disks IRIX itself wrote (4.0.5 on IP6 and IP12, 5.3 on the Indy): read
+# this way no block of any file is marked free; read most significant bit first
+# 3, 28 and 947 blocks are.
+
+def bit_free(bitmap, block_num):
+    return bool(bitmap[block_num >> 3] & (1 << (block_num & 7)))
+
+
+def mark_allocated(bitmap, block_num):
+    bitmap[block_num >> 3] &= ~(1 << (block_num & 7)) & 0xFF
+
+
+def mark_free(bitmap, block_num):
+    bitmap[block_num >> 3] |= 1 << (block_num & 7)
+
+
 # ── Correct 0xBEEF Directory Block Builder ───────────────────────────
 
 def build_dir_blocks(entries):
@@ -96,7 +115,9 @@ def build_dir_blocks(entries):
 
         entries_in_block = []
         for e in remaining:
-            name_bytes = e[0].encode('ascii', errors='replace')
+            # bytes are stored as they are: a rewrite must not change names
+            name_bytes = (e[0] if isinstance(e[0], bytes)
+                          else e[0].encode('ascii', errors='replace'))
             entry_size = 5 + len(name_bytes)  # 4(ino) + 1(namelen) + name
             entries_in_block.append((e, name_bytes, entry_size))
 
@@ -948,37 +969,37 @@ class EFSImageBuilder:
             bm_bytes = (self.fs_size + 7) // 8
             bitmap = bytearray(b'\xff' * bm_bytes)
 
-            def mark_allocated(block_num):
+            def take(block_num):
                 if 0 <= block_num < self.fs_size:
-                    bitmap[block_num // 8] &= ~(1 << (7 - (block_num % 8)))
+                    mark_allocated(bitmap, block_num)
 
             # Mark boot block (0) and superblock (1) as allocated
-            mark_allocated(0)
-            mark_allocated(1)
+            take(0)
+            take(1)
 
             # Mark bitmap blocks as allocated
             for b in range(self.bitmap_start,
                            self.bitmap_start + self.bitmap_blocks):
-                mark_allocated(b)
+                take(b)
 
             # Mark inode blocks in each CG as allocated
             for cg in range(self.ncg):
                 cg_start = self.firstcg + cg * self.cgfsize
                 for b in range(cg_start, cg_start + self.cgisize):
-                    mark_allocated(b)
+                    take(b)
 
             # Mark data blocks used by files/dirs as allocated
             for ino, (_, data_blocks) in inode_table.items():
                 for bn, chunk in data_blocks:
                     nblocks = (len(chunk) + EFS_BLOCK_SIZE - 1) // EFS_BLOCK_SIZE
                     for b in range(bn, bn + nblocks):
-                        mark_allocated(b)
+                        take(b)
 
             # Mark the revolving superblock (fs_size - 1) as allocated: it is
             # not file data, and a later writer that trusts this bitmap must
             # never put a file there (the live allocator in
             # pyirix.efs.operations allocates from this bitmap).
-            mark_allocated(self.fs_size - 1)
+            take(self.fs_size - 1)
 
             # Count free DATA blocks (only data areas, not inode/metadata)
             free_blocks = 0
@@ -987,7 +1008,7 @@ class EFSImageBuilder:
                 data_start = cg_start + self.cgisize
                 data_end = cg_start + self.cgfsize
                 for b in range(data_start, min(data_end, self.fs_size)):
-                    if bitmap[b // 8] & (1 << (7 - (b % 8))):
+                    if bit_free(bitmap, b):
                         free_blocks += 1
             # Pad to block boundary
             padded = bitmap + b'\x00' * (self.bitmap_blocks * EFS_BLOCK_SIZE - len(bitmap))
