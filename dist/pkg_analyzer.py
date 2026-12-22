@@ -1037,8 +1037,8 @@ class EFSImageScanner:
 
     def _get_efs(self):
         if self._efs is None:
-            import efs_reader
-            self._efs = efs_reader
+            from pyirix.efs import reader
+            self._efs = reader
         return self._efs
 
     # Extensions that are NOT spec files (same as CDScanner)
@@ -1223,31 +1223,9 @@ class EFSImageScanner:
 
     @staticmethod
     def _parse_idb_bytes(data: bytes) -> list:
-        """Parse subsystem names from .idb file contents in memory.
-
-        IDB format: type perms owner group install_path src_path [attrs...] subsystem
-        The subsystem name is always the LAST field and matches product.type.name.
-        """
-        subsystems = set()
-        subsys_re = re.compile(r'^[a-zA-Z_][a-zA-Z0-9_+]*\.\w+\.\w+')
-        try:
-            text = data.decode('latin-1', errors='replace')
-            for line in text.split('\n'):
-                line = line.strip()
-                if not line:
-                    continue
-                parts = line.split()
-                if len(parts) < 7:
-                    continue
-                if parts[0] not in ('d', 'f', 'l', 'c', 'b', 'p'):
-                    continue
-                # Subsystem name is the last field
-                candidate = parts[-1]
-                if subsys_re.match(candidate):
-                    subsystems.add(candidate)
-        except Exception:
-            pass
-        return sorted(subsystems)
+        """The subsystem names of .idb file contents in memory."""
+        found = (parse_line(line) for line in data.decode('latin-1').split('\n'))
+        return sorted({e.subsystem for e in found if e and e.subsystem})
 
 
 # Add parse_bytes class method to SpecFileParser
@@ -2156,6 +2134,15 @@ class FamilyResolver:
         # Step 6: Ensure foundation CDs if overlays are selected
         selected = self._ensure_foundation(selected, warnings)
 
+        # Oldest first: build-dist lets a later image replace the files of an
+        # earlier one, so the overlays have to follow the foundation.
+        def age(image):
+            row = self.db.conn.execute(
+                "SELECT median_timestamp FROM images WHERE md5_hash = ?",
+                (image[0],)).fetchone()
+            return (row[0] if row else None) or 0
+        selected.sort(key=age)
+
         # Compute total size
         total_size = 0
         for md5, filename, prods in selected:
@@ -2597,7 +2584,7 @@ def cmd_conflicts(args):
     print(f"{len(real)} version conflict(s):")
     for c in real:
         for cd_name, ts, spec in c.entries:
-            print(f"  {c.product_name:25s} {spec:30s} ts={ts or '?':>12s}  {cd_name}")
+            print(f"  {c.product_name:25s} {spec:30s} ts={ts or '?':>12}  {cd_name}")
         print()
 
     return 1
