@@ -43,11 +43,8 @@ from pyirix.xfs.directory import (
     add_entry_sf,
     remove_entry_sf,
     init_dir_sf,
-    add_entry_v1_leaf,
-    remove_entry_v1_leaf,
     add_entry_dir2_block,
     remove_entry_dir2_block,
-    sf_to_v1_leaf,
     sf_to_dir2_block,
 )
 

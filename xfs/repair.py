@@ -149,11 +149,6 @@ def check_xfs(f, part_offset):
 # TYPE and the log -- and never read a single directory block. A directory that
 # is corrupt, a directory that is merely full, and a directory that is healthy
 # all produced the same six PASS lines.
-#
-# That matters because the writer cannot grow a dir2 BLOCK into a LEAF
-# (sf_to_dir2_block exists; block->leaf does not), so a directory with enough
-# entries simply stops accepting them. Without traversal, a checker cannot tell
-# an operator which of the three states they are in.
 
 DIR_CHECK_MAX_DIRS = 20000        # bound: a full walk of a 4 GiB fs is seconds,
                                   # but say so rather than walking forever
@@ -211,29 +206,33 @@ def _check_directory_tree(f, part_offset, sb, r):
         neither XFS_DIR2_BLOCK_MAGIC nor a DA node);
       * an entry whose child inode does not exist -- the silent skip that
         list_dir() performs and that would otherwise hide a hole;
-      * a directory at its block-capacity ceiling (the measured ~120 long-name
-        case) -- reported as INFO, because it is a LIMIT not a fault.
+      * a version 1 block directory with any fault of its tree: links, hashes,
+        order, unmapped or unused blocks, missing . and .. (see dirv1.py).
 
     It does NOT verify bestfree/bestfree offsets or free-space accounting:
     those require the dir2 data-header semantics that the last wrong reading in
     this area got wrong (a bestfree offset read as a magic). A check that
     guesses at a structure it does not parse is worse than no check.
     """
-    from pyirix.xfs.directory import read_dir_entries, read_dir_sf
-    from pyirix.xfs.constants import (XFS_DINODE_FMT_BTREE, XFS_DINODE_FMT_EXTENTS,
-                                      XFS_DINODE_FMT_LOCAL)
+    from pyirix.xfs.directory import read_dir_entries
+    from pyirix.xfs.constants import XFS_DINODE_FMT_LOCAL
+    from pyirix.xfs.dirv1 import DirV1, LEGACY_INDEX
+    from pyirix.xfs.ondisk import has_dirv2
 
     root = sb['sb_rootino']
     seen = set()
     stack = [(root, '/')]
     dirs = files = 0
+    stack_left = False
     unreadable_dirs, unparsable_dirs, holes, bad_headers = [], [], [], []
-    full_dirs = 0
 
     while stack:
         ino, path = stack.pop()
-        if ino in seen or dirs >= DIR_CHECK_MAX_DIRS:
+        if ino in seen:
             continue
+        if dirs >= DIR_CHECK_MAX_DIRS:
+            stack_left = True
+            break
         seen.add(ino)
         try:
             inode = read_inode(f, part_offset, sb, ino)
@@ -246,6 +245,13 @@ def _check_directory_tree(f, part_offset, sb, r):
         if (inode['di_mode'] & 0o170000) != 0o040000:
             continue
         dirs += 1
+        # The version 1 format is checked in full; dir2 blocks by their magic.
+        if inode['di_format'] != XFS_DINODE_FMT_LOCAL and not has_dirv2(sb):
+            bad = DirV1(f, part_offset, sb, inode).problems()
+            if bad:
+                bad_headers.append((path, '; '.join(bad[:3])))
+                if bad[0] != LEGACY_INDEX:
+                    continue
         try:
             entries = read_dir_entries(f, part_offset, sb, inode)
         except Exception as e:
@@ -256,19 +262,11 @@ def _check_directory_tree(f, part_offset, sb, r):
         # corrupted header yields an EMPTY entry list and looks like an empty
         # directory. That is the silent hole this check exists to close, so the
         # magic must be tested HERE rather than inferred from the parse result.
-        if inode['di_format'] in (XFS_DINODE_FMT_EXTENTS, XFS_DINODE_FMT_BTREE):
+        if has_dirv2(sb) and inode['di_format'] != XFS_DINODE_FMT_LOCAL:
             bad = _dir_block_magics_bad(f, part_offset, sb, inode)
             if bad:
                 bad_headers.append((path, bad))
                 continue
-        # A grown directory whose single block is at capacity is a LIMIT, and it
-        # is the state that makes create_file refuse. Surface it as INFO once.
-        if inode['di_format'] in (XFS_DINODE_FMT_EXTENTS, XFS_DINODE_FMT_BTREE):
-            try:
-                if inode['di_size'] and inode['di_size'] <= sb['sb_blocksize']:
-                    full_dirs += 1
-            except Exception:
-                pass
         for name, child_ino in entries:
             files += 1
             try:
@@ -294,8 +292,7 @@ def _check_directory_tree(f, part_offset, sb, r):
                  unparsable_dirs[0][0], unparsable_dirs[0][1]))
     if bad_headers:
         r.add('FAIL', 'dir_block_magic',
-              "%d director%s with a block header that is neither a V1 leaf (0xFEEB) "
-              "nor dir2 (XD2B/XD2D) (first: %s: %s)"
+              "%d director%s with a bad block or index (first: %s: %s)"
               % (len(bad_headers), 'y' if len(bad_headers) == 1 else 'ies',
                  bad_headers[0][0], bad_headers[0][1]))
     if holes:
@@ -306,11 +303,11 @@ def _check_directory_tree(f, part_offset, sb, r):
                  holes[0][0], holes[0][1], holes[0][2]))
     level = 'FAIL' if (unreadable_dirs or unparsable_dirs or holes or bad_headers) else 'PASS'
     r.add(level, 'dir_tree',
-          "%d director%s, %d entr%s traversed%s"
-          % (dirs, 'y' if dirs == 1 else 'ies', files, 'y' if files == 1 else 'ies',
-             "" if not full_dirs else
-             "; %d at single-block capacity (new entries will be refused)"
-             % full_dirs))
+          "%d director%s, %d entr%s traversed"
+          % (dirs, 'y' if dirs == 1 else 'ies', files, 'y' if files == 1 else 'ies'))
+    if stack_left:
+        r.add('WARN', 'dir_tree_limit',
+              f"stopped after {DIR_CHECK_MAX_DIRS} directories; the rest is not checked")
 
 
 def _check_ag_trees(f, part_offset, sb, r, skip):

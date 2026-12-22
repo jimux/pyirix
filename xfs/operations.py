@@ -4,7 +4,6 @@ Read operations migrated from sgi_mcp/sgi_fs.py lines 975-1037.
 Write operations are new.
 """
 
-import copy
 import functools
 import struct
 import time
@@ -12,10 +11,7 @@ import time
 from pyirix.xfs.constants import (
     S_IFMT, S_IFDIR, S_IFREG, S_IFLNK, S_IFCHR, S_IFBLK, S_IFIFO,
     XFS_DINODE_FMT_DEV,
-    XFS_DINODE_FMT_LOCAL, XFS_DINODE_FMT_EXTENTS, XFS_DINODE_FMT_BTREE,
-    XFS_DIR_LEAF_MAGIC, XFS_DIR2_BLOCK_MAGIC, XFS_DA_NODE_MAGIC,
-    XFS_DIR_LEAF_HDR_SIZE,
-    XFS_DIR2_MAX_SHORT_INUM,
+    XFS_DINODE_FMT_LOCAL,
     XFSError, XFSCorruptionError, XFSPathError,
     XFSExistsError, XFSNotEmptyError, XFSNoSpaceError,
 )
@@ -23,16 +19,15 @@ from pyirix.xfs.superblock import read_superblock, write_superblock, zero_log
 from pyirix.xfs.inode import (
     read_inode, write_inode, init_inode,
     read_file_data, write_file_data, read_symlink,
-    get_extents, set_extents, fork_blocks,
+    fork_blocks,
 )
 from pyirix.xfs.directory import (
     read_dir_entries, read_dir_sf, read_dir_sf_parent,
     add_entry_sf, remove_entry_sf, init_dir_sf,
-    add_entry_v1_leaf, remove_entry_v1_leaf, xfs_da_hashname,
-    v1_leaf_to_node,
     add_entry_dir2_block, remove_entry_dir2_block,
-    sf_to_v1_leaf, sf_to_dir2_block,
+    sf_to_dir2_block,
 )
+from pyirix.xfs.dirv1 import DirV1, create_v1
 from pyirix.xfs.ondisk import has_dirv2
 from pyirix.xfs.alloc import alloc_blocks_for_file, free_fsblocks
 from pyirix.xfs.ialloc import alloc_inode, free_inode
@@ -400,12 +395,6 @@ def create_file(f, part_offset, sb, path, data, mode=0o100644, uid=0, gid=0):
 
     parent_ino, basename = resolve_parent(f, part_offset, sb, path)
 
-    # Refuse BEFORE allocating: on a grown DA B+tree (or full) parent the entry
-    # cannot land, and _add_dir_entry would otherwise fail after the inode and
-    # data blocks were already spent -- an inode+blocks leak per failed file.
-    if not _can_add_dir_entry(f, part_offset, sb, parent_ino, basename):
-        raise _cannot_add(basename)
-
     # Allocate a new inode
     new_ino = alloc_inode(f, part_offset, sb)
 
@@ -478,9 +467,6 @@ def create_symlink(f, part_offset, sb, path, target, uid=0, gid=0):
             f"symlink target {len(tb)}B exceeds inline capacity {max_inline}B "
             "(extent-form symlinks not implemented)")
 
-    if not _can_add_dir_entry(f, part_offset, sb, parent_ino, basename):
-        raise _cannot_add(basename)
-
     new_ino = alloc_inode(f, part_offset, sb)
     inode = init_inode(sb, S_IFLNK | 0o777, uid=uid, gid=gid)
     inode['di_format'] = XFS_DINODE_FMT_LOCAL
@@ -513,9 +499,6 @@ def mknod(f, part_offset, sb, path, mode, rdev, uid=0, gid=0):
     if resolve_path(f, part_offset, sb, path) is not None:
         raise XFSExistsError(f"Path already exists: {path}")
     parent_ino, basename = resolve_parent(f, part_offset, sb, path)
-
-    if not _can_add_dir_entry(f, part_offset, sb, parent_ino, basename):
-        raise _cannot_add(basename)
 
     new_ino = alloc_inode(f, part_offset, sb)
     inode = init_inode(sb, mode, uid=uid, gid=gid)
@@ -586,11 +569,6 @@ def mkdir(f, part_offset, sb, path, mode=0o40755, uid=0, gid=0):
         raise XFSExistsError(f"Path already exists: {path}")
 
     parent_ino, basename = resolve_parent(f, part_offset, sb, path)
-
-    # Refuse BEFORE allocating -- see create_file.  A mkdir spends no data
-    # blocks but still leaks its inode on an unsupported parent.
-    if not _can_add_dir_entry(f, part_offset, sb, parent_ino, basename):
-        raise _cannot_add(basename)
 
     # Allocate inode
     new_ino = alloc_inode(f, part_offset, sb)
@@ -686,303 +664,58 @@ def chown(f, part_offset, sb, path, uid, gid):
 
 # ── Directory Entry Helpers ─────────────────────────────────────────
 
-_PROBE_INO = XFS_DIR2_MAX_SHORT_INUM + 1  # forces the dir2 SF 4->8 upgrade
-
-
-def _cannot_add(name):
-    """The one XFSError raised for every un-addable parent, pre-flight or real."""
-    return XFSError(
-        f"Cannot add directory entry '{name}' — directory full or unsupported format")
-
-
-class _ScratchFile:
-    """Copy-on-write view of an open file: reads see overlay writes, but
-    nothing reaches the underlying file.
-
-    Used by ``_can_add_dir_entry`` to run the REAL block-format inserter
-    against throwaway state, so the prediction cannot drift from
-    ``_add_dir_entry`` (the same routine computes both), while the image stays
-    byte-for-byte intact.
-    """
-
-    def __init__(self, f):
-        self._f = f
-        self._pos = 0
-        self._overlay = {}
-
-    def seek(self, offset, whence=0):
-        if whence == 0:
-            self._pos = offset
-        elif whence == 1:
-            self._pos += offset
-        elif whence == 2:
-            self._f.seek(0, 2)
-            self._pos = self._f.tell() + offset
-        return self._pos
-
-    def tell(self):
-        return self._pos
-
-    def read(self, n=-1):
-        self._f.seek(self._pos)
-        data = bytearray(self._f.read(n))
-        start = self._pos
-        end = start + len(data)
-        for off, chunk in self._overlay.items():
-            s = max(off, start)
-            e = min(off + len(chunk), end)
-            if s < e:
-                data[s - start:e - start] = chunk[s - off:e - off]
-        self._pos += len(data)
-        return bytes(data)
-
-    def write(self, data):
-        self._overlay[self._pos] = bytes(data)
-        self._pos += len(data)
-        return len(data)
-
-    def flush(self):
-        pass
-
-
-def _has_contiguous_free(f, part_offset, sb, nblocks):
-    """True if some AG's longest free extent can hold ``nblocks`` contiguously."""
-    from pyirix.xfs.alloc import read_agf
-
-    for agno in range(sb['sb_agcount']):
-        agf = read_agf(f, part_offset, sb, agno)
-        if agf is not None and agf.get('agf_longest', 0) >= nblocks:
-            return True
-    return False
-
-
-def _can_add_dir_entry(f, part_offset, sb, parent_ino, name):
-    """Predict whether ``_add_dir_entry`` can succeed, WITHOUT touching disk.
-
-    Mirrors ``_add_dir_entry``'s success conditions so callers can raise before
-    spending an inode and data blocks.  A ``False`` is always safe; a ``True``
-    means the subsequent real add must succeed:
-
-    - shortform parent: dry-run ``add_entry_sf`` on a deep copy.  If full, the
-      real path converts one block; report success only when an AG's longest
-      free extent can hold the block(s) the conversion needs.
-    - grown (extents/btree) parent: run the real V1-leaf/XD2B inserter against
-      a scratch overlay.  A DA B+tree node (0xFEBE) fits neither and is
-      refused, which is the measured leak (an inode/data block already spent
-      before ``_add_dir_entry`` raised).
-    """
-    parent_inode = read_inode(f, part_offset, sb, parent_ino)
-    if parent_inode is None:
-        return False
-
-    fmt = parent_inode['di_format']
-
-    if fmt == XFS_DINODE_FMT_LOCAL:
-        probe = copy.deepcopy(parent_inode)
-        if add_entry_sf(probe, sb, name, _PROBE_INO):
-            return True
-        # Shortform is full -- the real path converts to a single block (dir2
-        # dirs convert 1 << dirblklog fsblocks).  Only claim it if the space
-        # exists, so a conversion that would fail does not leak an inode.
-        nblocks = (1 << sb['sb_dirblklog']) if has_dirv2(sb) else 1
-        return _has_contiguous_free(f, part_offset, sb, nblocks)
-
-    if fmt in (XFS_DINODE_FMT_EXTENTS, XFS_DINODE_FMT_BTREE):
-        extents = get_extents(f, part_offset, sb, parent_inode)
-        if not extents:
-            return False
-
-        from pyirix.xfs.ondisk import fsblock_to_offset
-
-        _startoff, startblock, _blockcount = extents[0]
-        f.seek(fsblock_to_offset(sb, part_offset, startblock))
-        header = f.read(16)
-        if len(header) < 16:
-            return False
-        magic2 = struct.unpack('>H', header[8:10])[0]
-        magic4 = struct.unpack('>I', header[0:4])[0]
-        # A DA B+tree node is a SUPPORTED state now: _add_dir_entry splits a
-        # full leaf and inserts into the right child. Claiming it is safe only
-        # if there is space for the split (node + 2 leaves).
-        if magic2 == XFS_DA_NODE_MAGIC:
-            return _has_contiguous_free(f, part_offset, sb, 3)
-
-        if magic2 != XFS_DIR_LEAF_MAGIC and magic4 != XFS_DIR2_BLOCK_MAGIC:
-            return False  # unknown format
-
-        scratch = _ScratchFile(f)
-        if magic2 == XFS_DIR_LEAF_MAGIC:
-            if add_entry_v1_leaf(scratch, part_offset, sb, parent_inode,
-                                 name, _PROBE_INO):
-                return True
-            # LEAF FULL -> the real path SPLITS (see _add_dir_entry). Claim it
-            # only if the split's three blocks are available, so a caller is
-            # never told yes and then refused.
-            return _has_contiguous_free(f, part_offset, sb, 3)
-        return bool(add_entry_dir2_block(
-            scratch, part_offset, sb, parent_inode, name, _PROBE_INO))
-
-    return False
+def _name_bytes(name):
+    data = name.encode('latin-1', errors='replace') if isinstance(name, str) else name
+    if not 0 < len(data) < 256 or b'/' in data or data in (b'.', b'..') \
+            or (isinstance(name, str) and data.decode('latin-1') != name):
+        raise XFSPathError(f"not a valid file name: {name!r}")
+    return data
 
 
 def _add_dir_entry(f, part_offset, sb, parent_ino, name, child_ino):
-    """Add a directory entry, handling format conversions."""
-    parent_inode = read_inode(f, part_offset, sb, parent_ino)
-    if parent_inode is None:
-        raise XFSCorruptionError(f"Cannot read parent inode {parent_ino}")
+    """Add a directory entry, changing the directory's format when it grows."""
+    parent = read_inode(f, part_offset, sb, parent_ino)
+    if parent is None or (parent['di_mode'] & S_IFMT) != S_IFDIR:
+        raise XFSCorruptionError(f"Inode {parent_ino} is not a directory")
+    raw_name = _name_bytes(name)
+    local = parent['di_format'] == XFS_DINODE_FMT_LOCAL
 
-    fmt = parent_inode['di_format']
-
-    if fmt == XFS_DINODE_FMT_LOCAL:
-        # Try shortform first
-        if add_entry_sf(parent_inode, sb, name, child_ino):
-            write_inode(f, part_offset, sb, parent_ino, parent_inode)
-            return
-
-        # Shortform full — convert to block format
-        def _alloc(f, po, s, count):
-            return alloc_blocks_for_file(f, po, s, count)
-
-        sf_parent = read_dir_sf_parent(parent_inode, sb)
-        if sf_parent is None:
-            sf_parent = parent_ino  # root dir points to itself
-
-        if has_dirv2(sb):
-            if sf_to_dir2_block(f, part_offset, sb, parent_inode, parent_ino, sf_parent, _alloc):
-                if add_entry_dir2_block(f, part_offset, sb, parent_inode, name, child_ino):
-                    write_inode(f, part_offset, sb, parent_ino, parent_inode)
-                    return
+    if local and add_entry_sf(parent, sb, name, child_ino):
+        pass
+    elif not has_dirv2(sb):
+        if local:
+            above = read_dir_sf_parent(parent, sb)
+            entries = [(b'.', parent_ino), (b'..', above)]
+            entries += [(n.encode('latin-1'), i) for n, i in read_dir_sf(parent, sb)]
+            create_v1(f, part_offset, sb, parent, entries + [(raw_name, child_ino)])
         else:
-            if sf_to_v1_leaf(f, part_offset, sb, parent_inode, parent_ino, sf_parent, _alloc):
-                if add_entry_v1_leaf(f, part_offset, sb, parent_inode, name, child_ino):
-                    write_inode(f, part_offset, sb, parent_ino, parent_inode)
-                    return
-
-    elif fmt in (XFS_DINODE_FMT_EXTENTS, XFS_DINODE_FMT_BTREE):
-        # Try adding to existing block format
-        extents = get_extents(f, part_offset, sb, parent_inode)
-        if extents:
-            from pyirix.xfs.ondisk import fsblock_to_offset
-            import struct
-
-            # Detect block type
-            startoff, startblock, blockcount = extents[0]
-            disk_off = fsblock_to_offset(sb, part_offset, startblock)
-            f.seek(disk_off)
-            header = f.read(16)
-
-            magic2 = struct.unpack('>H', header[8:10])[0]
-            magic4 = struct.unpack('>I', header[0:4])[0]
-
-            if magic2 == XFS_DIR_LEAF_MAGIC:
-                if add_entry_v1_leaf(f, part_offset, sb, parent_inode, name, child_ino):
-                    write_inode(f, part_offset, sb, parent_ino, parent_inode)
-                    return
-                # LEAF FULL. A V1 leaf is a B+tree leaf (xfs_dir_leaf.c), so the
-                # tree grows: split into two leaves under a DA node, then add
-                # into whichever leaf owns the name. Without this the directory
-                # simply stops accepting entries -- measured at 118 long names,
-                # and it left 1 of 118 demos unplaceable.
-                _r = v1_leaf_to_node(
-                    f, part_offset, sb, parent_inode, parent_ino,
-                    lambda ff, o, s, c: alloc_blocks_for_file(ff, o, s, c))
-                if _r:
-                    node_fs, leaf_fs = _r
-                    write_inode(f, part_offset, sb, parent_ino, parent_inode)
-                    # choose the leaf: the one whose first-entry hash is <= ours
-                    nb = xfs_da_hashname(name.encode() if isinstance(name, str) else name)
-                    target = leaf_fs[0]
-                    for i, fsb in enumerate(leaf_fs):
-                        f.seek(fsblock_to_offset(sb, part_offset, fsb))
-                        _blk = f.read(16)
-                        _cnt = struct.unpack('>H', _blk[12:14])[0]
-                        if _cnt:
-                            _e = XFS_DIR_LEAF_HDR_SIZE
-                            f.seek(fsblock_to_offset(sb, part_offset, fsb) + _e)
-                            _h = struct.unpack('>I', f.read(4))[0]
-                            if _h <= nb:
-                                target = fsb
-                    # add_entry_v1_leaf works from the inode's FIRST extent, so
-                    # point the inode at the chosen leaf for the insert.
-                    _realext = get_extents(f, part_offset, sb, parent_inode)
-                    set_extents(parent_inode, sb, [(0, target, 1)])
-                    inserted = add_entry_v1_leaf(f, part_offset, sb, parent_inode,
-                                                 name, child_ino)
-                    set_extents(parent_inode, sb, [(0, node_fs, 1)])
-                    if inserted:
-                        write_inode(f, part_offset, sb, parent_ino, parent_inode)
-                        return
-            elif magic4 == XFS_DIR2_BLOCK_MAGIC:
-                if add_entry_dir2_block(f, part_offset, sb, parent_inode, name, child_ino):
-                    write_inode(f, part_offset, sb, parent_ino, parent_inode)
-                    return
-            elif magic2 == XFS_DA_NODE_MAGIC:
-                # Already a node: pick the child leaf and insert there.
-                nb = xfs_da_hashname(name.encode() if isinstance(name, str) else name)
-                children = []
-                f.seek(disk_off + 16)
-                _cnt = struct.unpack('>H', header[12:14])[0]
-                for _i in range(_cnt):
-                    _ent = f.read(8)
-                    if len(_ent) < 8:
-                        break
-                    children.append(struct.unpack('>I', _ent[4:8])[0])
-                target = children[0] if children else None
-                for i, fsb in enumerate(children):
-                    f.seek(fsblock_to_offset(sb, part_offset, fsb) + XFS_DIR_LEAF_HDR_SIZE)
-                    _h = struct.unpack('>I', f.read(4))[0]
-                    if _h <= nb:
-                        target = fsb
-                if target is not None:
-                    set_extents(parent_inode, sb, [(0, target, 1)])
-                    inserted = add_entry_v1_leaf(f, part_offset, sb, parent_inode,
-                                                 name, child_ino)
-                    set_extents(parent_inode, sb, [(0, startblock, 1)])
-                    if inserted:
-                        write_inode(f, part_offset, sb, parent_ino, parent_inode)
-                        return
-
-    raise _cannot_add(name)
+            DirV1(f, part_offset, sb, parent).insert(raw_name, child_ino)
+    else:
+        if local and not sf_to_dir2_block(
+                f, part_offset, sb, parent, parent_ino,
+                read_dir_sf_parent(parent, sb), alloc_blocks_for_file):
+            raise XFSError(f"Cannot convert the directory for '{name}'")
+        if not add_entry_dir2_block(f, part_offset, sb, parent, name, child_ino):
+            raise XFSError(f"Cannot add directory entry '{name}': "
+                           f"directory full or unsupported format")
+    write_inode(f, part_offset, sb, parent_ino, parent)
 
 
 def _remove_dir_entry(f, part_offset, sb, parent_ino, name):
     """Remove a directory entry, handling all formats."""
-    parent_inode = read_inode(f, part_offset, sb, parent_ino)
-    if parent_inode is None:
-        raise XFSCorruptionError(f"Cannot read parent inode {parent_ino}")
+    parent = read_inode(f, part_offset, sb, parent_ino)
+    if parent is None or (parent['di_mode'] & S_IFMT) != S_IFDIR:
+        raise XFSCorruptionError(f"Inode {parent_ino} is not a directory")
+    if parent['di_format'] == XFS_DINODE_FMT_LOCAL:
+        found = remove_entry_sf(parent, sb, name)
+    elif not has_dirv2(sb):
+        found = DirV1(f, part_offset, sb, parent).remove(_name_bytes(name))
+    else:
+        found = remove_entry_dir2_block(f, part_offset, sb, parent, name)
+    if not found:
+        raise XFSPathError(f"Entry '{name}' not found in parent directory")
+    write_inode(f, part_offset, sb, parent_ino, parent)
 
-    fmt = parent_inode['di_format']
-
-    if fmt == XFS_DINODE_FMT_LOCAL:
-        if remove_entry_sf(parent_inode, sb, name):
-            write_inode(f, part_offset, sb, parent_ino, parent_inode)
-            return
-
-    elif fmt in (XFS_DINODE_FMT_EXTENTS, XFS_DINODE_FMT_BTREE):
-        extents = get_extents(f, part_offset, sb, parent_inode)
-        if extents:
-            from pyirix.xfs.ondisk import fsblock_to_offset
-            import struct
-
-            startoff, startblock, blockcount = extents[0]
-            disk_off = fsblock_to_offset(sb, part_offset, startblock)
-            f.seek(disk_off)
-            header = f.read(16)
-
-            magic2 = struct.unpack('>H', header[8:10])[0]
-            magic4 = struct.unpack('>I', header[0:4])[0]
-
-            if magic2 == XFS_DIR_LEAF_MAGIC:
-                if remove_entry_v1_leaf(f, part_offset, sb, parent_inode, name):
-                    return
-            elif magic4 == XFS_DIR2_BLOCK_MAGIC:
-                if remove_entry_dir2_block(f, part_offset, sb, parent_inode, name):
-                    return
-
-    raise XFSPathError(f"Entry '{name}' not found in parent directory")
-
-
-# ── Formatting Helpers ──────────────────────────────────────────────
 
 def _type_char(ft):
     """Get single character for file type."""

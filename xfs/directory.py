@@ -72,7 +72,7 @@ def read_dir_sf(inode, sb=None):
         namelen = data[offset + 8]
         if offset + 9 + namelen > len(data):
             break
-        name = data[offset + 9:offset + 9 + namelen].decode('ascii', errors='replace')
+        name = data[offset + 9:offset + 9 + namelen].decode('latin-1')
         offset += 9 + namelen
 
         if name not in ('.', '..') and ino > 0:
@@ -163,41 +163,15 @@ def _read_dir_sf_parent_v2(data):
         return struct.unpack('>I', data[2:6])[0]
 
 
-def _parse_dir_da_node(f, part_offset, sb, block_data, entries):
-    """Read a V1 DA B+tree node and recurse into the leaf blocks it names.
-
-    Layout (kern/fs/xfs/xfs_da_btree.h):
-      xfs_da_blkinfo_t  forw(4) back(4) magic(2) pad(2)      = 16
-      count(2) level(2)                                      = 20
-      then `count` x { hashval(4), before(4) }               = 8 each
-    `before` is the fsblock of the child that precedes that key.
-    """
-    blocksize = sb['sb_blocksize']
-    count = struct.unpack('>H', block_data[12:14])[0]
-    if count <= 0 or count > 512:
-        return
-    off = 16
-    for _i in range(count):
-        if off + 8 > len(block_data):
-            return
-        _hashval = struct.unpack('>I', block_data[off:off + 4])[0]
-        child_fs = struct.unpack('>I', block_data[off + 4:off + 8])[0]
-        off += 8
-        f.seek(fsblock_to_offset(sb, part_offset, child_fs))
-        child = f.read(blocksize)
-        if len(child) < XFS_DIR_LEAF_HDR_SIZE:
-            continue
-        m2 = struct.unpack('>H', child[8:10])[0]
-        if m2 == XFS_DIR_LEAF_MAGIC:
-            _parse_dir_v1_leaf(child, entries)
-        elif m2 == XFS_DA_NODE_MAGIC:
-            # one more level than this writer creates, but a real filesystem
-            # can have it; recurse rather than silently losing entries.
-            _parse_dir_da_node(f, part_offset, sb, child, entries)
-
-
 def _read_dir_block(f, part_offset, sb, inode):
     """Read block/data format directory entries."""
+    if not has_dirv2(sb):
+        # Names are bytes; latin-1 maps each one to a character and back.
+        from pyirix.xfs.dirv1 import DirV1
+        return [(name.decode('latin-1'), ino)
+                for _h, ino, name in DirV1(f, part_offset, sb, inode).entries()
+                if name not in (b'.', b'..')]
+
     blocksize = sb['sb_blocksize']
     dirblklog = sb['sb_dirblklog']
 
@@ -216,21 +190,6 @@ def _read_dir_block(f, part_offset, sb, inode):
                 continue
 
             magic4 = struct.unpack('>I', block_data[0:4])[0]
-            magic2 = struct.unpack('>H', block_data[8:10])[0]
-
-            if magic2 == XFS_DIR_LEAF_MAGIC:
-                _parse_dir_v1_leaf(block_data, entries)
-                continue
-
-            # A DA B+tree NODE is an INDEX, not an entry block: it names the
-            # leaf blocks below it in its `before` fields. Without this branch a
-            # directory that grew past one leaf reads as EMPTY -- measured:
-            # split a 118-entry leaf into two + node and read_dir_entries
-            # returned 0. Follow the children, one level (the only depth this
-            # writer creates).
-            if magic2 == XFS_DA_NODE_MAGIC:
-                _parse_dir_da_node(f, part_offset, sb, block_data, entries)
-                continue
 
             if magic4 not in (XFS_DIR2_BLOCK_MAGIC, XFS_DIR2_DATA_MAGIC):
                 continue
@@ -247,37 +206,6 @@ def _read_dir_block(f, part_offset, sb, inode):
             _parse_dir_data_block(block_data, entries, sb)
 
     return entries
-
-
-def _parse_dir_v1_leaf(block_data, entries):
-    """Parse old IRIX V1 XFS leaf directory block (magic=0xfeeb).
-
-    Header (32 bytes):
-      da_blkinfo(12) + count(2) + namebytes(2) + firstused(2) + holes(1) + pad(1) + freemap(12)
-    Entry (8 bytes each):
-      hashval(4) + nameidx(2) + namelength(1) + pad(1)
-    Name at nameidx: inum(8) + name[namelength]
-    """
-    if len(block_data) < XFS_DIR_LEAF_HDR_SIZE:
-        return
-    count = struct.unpack('>H', block_data[12:14])[0]
-    if count == 0 or count > 512:
-        return
-    for i in range(count):
-        off = XFS_DIR_LEAF_HDR_SIZE + i * XFS_DIR_LEAF_ENTRY_SIZE
-        if off + 8 > len(block_data):
-            break
-        nameidx = struct.unpack('>H', block_data[off + 4:off + 6])[0]
-        namelength = block_data[off + 6]
-        if namelength == 0:
-            continue
-        if nameidx + 8 + namelength > len(block_data):
-            continue
-        inum = struct.unpack('>Q', block_data[nameidx:nameidx + 8])[0]
-        name = block_data[nameidx + 8:nameidx + 8 + namelength].decode(
-            'ascii', errors='replace')
-        if name not in ('.', '..') and inum > 0:
-            entries.append((name, inum))
 
 
 def _parse_dir_data_block(block_data, entries, sb):
@@ -349,7 +277,7 @@ def add_entry_sf(inode, sb, name, child_ino):
         return _add_entry_sf_v2(inode, sb, name, child_ino)
 
     if isinstance(name, str):
-        name_bytes = name.encode('ascii')
+        name_bytes = name.encode('latin-1')
     else:
         name_bytes = name
 
@@ -394,7 +322,7 @@ def remove_entry_sf(inode, sb, name):
         return _remove_entry_sf_v2(inode, sb, name)
 
     if isinstance(name, str):
-        name_bytes = name.encode('ascii')
+        name_bytes = name.encode('latin-1')
     else:
         name_bytes = name
 
@@ -729,160 +657,6 @@ def _remove_entry_sf_v2(inode, sb, name):
     return False
 
 
-# ── Write Operations: V1 Leaf ──────────────────────────────────────
-
-def add_entry_v1_leaf(f, part_offset, sb, inode, name, child_ino):
-    """Add an entry to a V1 leaf directory block.
-
-    Returns True if entry was added, False if block is full.
-    """
-    if isinstance(name, str):
-        name_bytes = name.encode('ascii')
-    else:
-        name_bytes = name
-
-    blocksize = sb['sb_blocksize']
-    extents = get_extents(f, part_offset, sb, inode)
-    if not extents:
-        return False
-
-    # Read the leaf block
-    startoff, startblock, blockcount = extents[0]
-    disk_off = fsblock_to_offset(sb, part_offset, startblock)
-    f.seek(disk_off)
-    block = bytearray(f.read(blocksize))
-
-    if len(block) < XFS_DIR_LEAF_HDR_SIZE:
-        return False
-
-    magic2 = struct.unpack('>H', block[8:10])[0]
-    if magic2 != XFS_DIR_LEAF_MAGIC:
-        return False
-
-    count = struct.unpack('>H', block[12:14])[0]
-    namebytes = struct.unpack('>H', block[14:16])[0]
-    firstused = struct.unpack('>H', block[16:18])[0]
-
-    # Name struct size: ino(8) + name bytes
-    name_struct_size = 8 + len(name_bytes)
-
-    # Check if there's room
-    entries_end = XFS_DIR_LEAF_HDR_SIZE + (count + 1) * XFS_DIR_LEAF_ENTRY_SIZE
-    new_firstused = firstused - name_struct_size
-
-    if entries_end > new_firstused:
-        return False  # no room
-
-    # Compute hash for this name
-    hashval = xfs_da_hashname(name_bytes)
-
-    # Find insertion point (entries are sorted by hashval)
-    insert_idx = count
-    for i in range(count):
-        eoff = XFS_DIR_LEAF_HDR_SIZE + i * XFS_DIR_LEAF_ENTRY_SIZE
-        ehash = struct.unpack('>I', block[eoff:eoff + 4])[0]
-        if hashval < ehash:
-            insert_idx = i
-            break
-        elif hashval == ehash:
-            # Same hash — insert after existing entries with same hash
-            insert_idx = i + 1
-
-    # Shift entries after insertion point
-    if insert_idx < count:
-        src = XFS_DIR_LEAF_HDR_SIZE + insert_idx * XFS_DIR_LEAF_ENTRY_SIZE
-        dst = src + XFS_DIR_LEAF_ENTRY_SIZE
-        remaining = (count - insert_idx) * XFS_DIR_LEAF_ENTRY_SIZE
-        block[dst:dst + remaining] = block[src:src + remaining]
-
-    # Write name struct at new_firstused
-    struct.pack_into('>Q', block, new_firstused, child_ino)
-    block[new_firstused + 8:new_firstused + 8 + len(name_bytes)] = name_bytes
-
-    # Write entry
-    eoff = XFS_DIR_LEAF_HDR_SIZE + insert_idx * XFS_DIR_LEAF_ENTRY_SIZE
-    struct.pack_into('>I', block, eoff, hashval)
-    struct.pack_into('>H', block, eoff + 4, new_firstused)
-    block[eoff + 6] = len(name_bytes)
-    block[eoff + 7] = 0  # pad
-
-    # Update header
-    struct.pack_into('>H', block, 12, count + 1)
-    struct.pack_into('>H', block, 14, namebytes + len(name_bytes))
-    struct.pack_into('>H', block, 16, new_firstused)
-
-    # Update freemap[0] (simplistic: just track first free region)
-    struct.pack_into('>H', block, 20, entries_end)
-    struct.pack_into('>H', block, 22, new_firstused - entries_end)
-
-    # Write block back
-    f.seek(disk_off)
-    f.write(bytes(block))
-
-    return True
-
-
-def remove_entry_v1_leaf(f, part_offset, sb, inode, name):
-    """Remove an entry from a V1 leaf directory block.
-
-    Returns True if found and removed, False otherwise.
-    """
-    if isinstance(name, str):
-        name_bytes = name.encode('ascii')
-    else:
-        name_bytes = name
-
-    blocksize = sb['sb_blocksize']
-    extents = get_extents(f, part_offset, sb, inode)
-    if not extents:
-        return False
-
-    startoff, startblock, blockcount = extents[0]
-    disk_off = fsblock_to_offset(sb, part_offset, startblock)
-    f.seek(disk_off)
-    block = bytearray(f.read(blocksize))
-
-    if len(block) < XFS_DIR_LEAF_HDR_SIZE:
-        return False
-
-    magic2 = struct.unpack('>H', block[8:10])[0]
-    if magic2 != XFS_DIR_LEAF_MAGIC:
-        return False
-
-    count = struct.unpack('>H', block[12:14])[0]
-
-    # Find the entry
-    for i in range(count):
-        eoff = XFS_DIR_LEAF_HDR_SIZE + i * XFS_DIR_LEAF_ENTRY_SIZE
-        nameidx = struct.unpack('>H', block[eoff + 4:eoff + 6])[0]
-        namelength = block[eoff + 6]
-
-        if namelength != len(name_bytes):
-            continue
-        if block[nameidx + 8:nameidx + 8 + namelength] == name_bytes:
-            # Found — remove entry from entry table (shift left)
-            if i < count - 1:
-                src = eoff + XFS_DIR_LEAF_ENTRY_SIZE
-                remaining = (count - 1 - i) * XFS_DIR_LEAF_ENTRY_SIZE
-                block[eoff:eoff + remaining] = block[src:src + remaining]
-
-            # Zero the last entry slot
-            last_off = XFS_DIR_LEAF_HDR_SIZE + (count - 1) * XFS_DIR_LEAF_ENTRY_SIZE
-            block[last_off:last_off + XFS_DIR_LEAF_ENTRY_SIZE] = b'\x00' * XFS_DIR_LEAF_ENTRY_SIZE
-
-            # Note: we don't reclaim name space (set holes=1 instead)
-            namebytes = struct.unpack('>H', block[14:16])[0]
-            struct.pack_into('>H', block, 12, count - 1)
-            struct.pack_into('>H', block, 14, namebytes - namelength)
-            block[18] = 1  # holes flag
-
-            f.seek(disk_off)
-            f.write(bytes(block))
-            return True
-
-    return False
-
-
 # ── Write Operations: Dir2 Block ───────────────────────────────────
 
 def add_entry_dir2_block(f, part_offset, sb, inode, name, child_ino):
@@ -1178,90 +952,6 @@ def _update_dir2_bestfree(block, dirblksize, data_endptr, ftype_size=0):
 
 # ── Shortform to Block Conversion ──────────────────────────────────
 
-def sf_to_v1_leaf(f, part_offset, sb, inode, ino, parent_ino, alloc_fn):
-    """Convert a shortform directory to a V1 leaf directory block.
-
-    Called when shortform can't hold any more entries.
-    alloc_fn(f, part_offset, sb, count) -> list of (fsblock, count) tuples.
-
-    Returns True on success.
-    """
-    blocksize = sb['sb_blocksize']
-
-    # Read current shortform entries
-    entries = read_dir_sf(inode)
-
-    # Allocate one block
-    allocations = alloc_fn(f, part_offset, sb, 1)
-    if not allocations:
-        return False
-    fsblock, count = allocations[0]
-
-    # Build V1 leaf block
-    block = bytearray(blocksize)
-
-    # da_blkinfo: forw(4)=0, back(4)=0, magic(2)=0xfeeb, pad(2)=0
-    struct.pack_into('>IIH', block, 0, 0, 0, XFS_DIR_LEAF_MAGIC)
-
-    # Add . and .. entries first, then all existing entries
-    all_entries = [('.', ino), ('..', parent_ino)] + entries
-
-    entry_count = len(all_entries)
-    firstused = blocksize
-    namebytes_total = 0
-
-    # Sort entries by hash for the entry table
-    hashed_entries = []
-    for name, entry_ino in all_entries:
-        name_bytes = name.encode('ascii') if isinstance(name, str) else name
-        hashval = xfs_da_hashname(name_bytes)
-        hashed_entries.append((hashval, name_bytes, entry_ino))
-    hashed_entries.sort(key=lambda x: x[0])
-
-    # Place name structs from end of block, entries from offset 32
-    for i, (hashval, name_bytes, entry_ino) in enumerate(hashed_entries):
-        name_struct_size = 8 + len(name_bytes)
-        firstused -= name_struct_size
-        namebytes_total += len(name_bytes)
-
-        # Write name struct
-        struct.pack_into('>Q', block, firstused, entry_ino)
-        block[firstused + 8:firstused + 8 + len(name_bytes)] = name_bytes
-
-        # Write entry
-        eoff = XFS_DIR_LEAF_HDR_SIZE + i * XFS_DIR_LEAF_ENTRY_SIZE
-        struct.pack_into('>I', block, eoff, hashval)
-        struct.pack_into('>H', block, eoff + 4, firstused)
-        block[eoff + 6] = len(name_bytes)
-        block[eoff + 7] = 0  # pad
-
-    # Update header
-    entries_end = XFS_DIR_LEAF_HDR_SIZE + entry_count * XFS_DIR_LEAF_ENTRY_SIZE
-    struct.pack_into('>H', block, 12, entry_count)
-    struct.pack_into('>H', block, 14, namebytes_total)
-    struct.pack_into('>H', block, 16, firstused)
-    block[18] = 0  # holes
-    block[19] = 0  # pad
-
-    # Freemap[0]: free region between entries and names
-    struct.pack_into('>HH', block, 20, entries_end, firstused - entries_end)
-    # Freemap[1] and [2]: empty
-    struct.pack_into('>HH', block, 24, 0, 0)
-    struct.pack_into('>HH', block, 28, 0, 0)
-
-    # Write block to disk
-    disk_off = fsblock_to_offset(sb, part_offset, fsblock)
-    f.seek(disk_off)
-    f.write(bytes(block))
-
-    # Update inode to point to the block
-    from pyirix.xfs.inode import set_extents
-    set_extents(inode, sb, [(0, fsblock, 1)])
-    inode['di_size'] = blocksize
-
-    return True
-
-
 def sf_to_dir2_block(f, part_offset, sb, inode, ino, parent_ino, alloc_fn):
     """Convert a dir2 shortform directory to a dir2 block (XD2B) directory.
 
@@ -1388,137 +1078,3 @@ def sf_to_dir2_block(f, part_offset, sb, inode, ino, parent_ino, alloc_fn):
     inode['di_size'] = dirblksize
 
     return True
-
-def v1_leaf_to_node(f, part_offset, sb, inode, ino, alloc_fn, max_pairs=2):
-    """Grow a FULL V1 leaf into two leaves under a DA B+tree node.
-
-    Measured ceiling before this existed: a V1 leaf holds ~116 entries of
-    19-character names or ~184 of 6-character names in one 4096-byte block; past
-    that add_entry_v1_leaf returns False and every further add is REFUSED, which
-    is what left 1 of 118 demos unplaceable in a delivered image.
-
-    On-disk layout followed (IRIX 6.5.7m kernel source, the authority for this
-    filesystem version):
-      kern/fs/xfs/xfs_da_btree.h
-        xfs_da_blkinfo_t   { dablk forw; dablk back; u16 magic; u16 pad }   16 B
-        xfs_da_node_hdr_t  { xfs_da_blkinfo_t info; u16 count; u16 level }  +4
-        xfs_da_node_entry_t{ dahash hashval; dablk before }                  8 B
-      kern/fs/xfs/xfs_dir_leaf.c :814  xfs_dir_leaf_split()
-        allocate a new leaf, rebalance the entries across the two, link them
-        with xfs_da_blk_link (info.forw/back), then promote the root.
-      kern/fs/xfs/xfs_da_btree.c :760 xfs_da_root_join / root split: the ROOT
-        becomes an intnode whose `before` fields name the child blocks.
-
-    This implements the two-child case only (max_pairs=2): one full leaf becomes
-    two leaves plus a level-1 node. Deeper trees would need the same routine run
-    again, which the caller can do by invoking this on the new node -- but a
-    two-way split raises the ceiling from ~116 to ~232 entries, which is beyond
-    every demo directory measured.
-
-    Returns (node_fsblock, [leaf0_fsblock, leaf1_fsblock]) or None if it cannot.
-    """
-    from pyirix.xfs.constants import (XFS_DIR_LEAF_MAGIC, XFS_DA_NODE_MAGIC,
-                                      XFS_DIR_LEAF_HDR_SIZE, XFS_DIR_LEAF_ENTRY_SIZE)
-    from pyirix.xfs.inode import set_extents
-    from pyirix.xfs.directory import xfs_da_hashname
-
-    blocksize = sb['sb_blocksize']
-    extents = get_extents(f, part_offset, sb, inode)
-    if not extents:
-        return None
-    _off, old_fs, _cnt = extents[0]
-    f.seek(fsblock_to_offset(sb, part_offset, old_fs))
-    old = bytearray(f.read(blocksize))
-    if len(old) < XFS_DIR_LEAF_HDR_SIZE:
-        return None
-    if struct.unpack('>H', old[8:10])[0] != XFS_DIR_LEAF_MAGIC:
-        return None
-
-    count = struct.unpack('>H', old[12:14])[0]
-    firstused = struct.unpack('>H', old[16:18])[0]
-
-    # Recover every entry as (hashval, inum, name) from the old leaf.
-    ents = []
-    for i in range(count):
-        eoff = XFS_DIR_LEAF_HDR_SIZE + i * XFS_DIR_LEAF_ENTRY_SIZE
-        hashval = struct.unpack('>I', old[eoff:eoff + 4])[0]
-        nameidx = struct.unpack('>H', old[eoff + 4:eoff + 6])[0]
-        nlen = old[eoff + 6]
-        if nlen == 0 or nameidx + 8 + nlen > len(old):
-            continue
-        inum = struct.unpack('>Q', old[nameidx:nameidx + 8])[0]
-        name = bytes(old[nameidx + 8:nameidx + 8 + nlen])
-        ents.append((hashval, inum, name))
-    if not ents:
-        return None
-    ents.sort(key=lambda e: e[0])
-
-    # Split at the median: first half stays, second half moves.
-    mid = len(ents) // 2
-    halves = [ents[:mid], ents[mid:]]
-
-    # alloc_blocks_for_file returns [(fsblock, extent_count)] -- possibly ONE
-    # tuple covering a contiguous run, not one tuple per block. Requiring three
-    # tuples rejected a perfectly good contiguous allocation of 3.
-    allocs = alloc_fn(f, part_offset, sb, 3)     # node + 2 leaves
-    if not allocs:
-        return None
-    fsblocks = []
-    for start, count in allocs:
-        fsblocks.extend(range(start, start + count))
-        if len(fsblocks) >= 3:
-            break
-    if len(fsblocks) < 3:
-        return None
-    node_fs, leaf_fs = fsblocks[0], [fsblocks[1], fsblocks[2]]
-
-    def _build_leaf(entries, forw, back):
-        blk = bytearray(blocksize)
-        struct.pack_into('>I', blk, 0, forw)          # blkinfo.forw
-        struct.pack_into('>I', blk, 4, back)          # blkinfo.back
-        struct.pack_into('>H', blk, 8, XFS_DIR_LEAF_MAGIC)
-        struct.pack_into('>H', blk, 10, 0)            # pad
-        struct.pack_into('>H', blk, 12, len(entries))  # count
-        # namebytes = total of (8 + nlen) name structs
-        nbytes = sum(8 + len(e[2]) for e in entries)
-        struct.pack_into('>H', blk, 14, nbytes)       # namebytes
-        ptr = blocksize
-        for i, (hashval, inum, name) in enumerate(entries):
-            ptr -= (8 + len(name))
-            struct.pack_into('>Q', blk, ptr, inum)
-            blk[ptr + 8:ptr + 8 + len(name)] = name
-            eoff = XFS_DIR_LEAF_HDR_SIZE + i * XFS_DIR_LEAF_ENTRY_SIZE
-            struct.pack_into('>I', blk, eoff, hashval)
-            struct.pack_into('>H', blk, eoff + 4, ptr)
-            blk[eoff + 6] = len(name)
-            blk[eoff + 7] = 0
-        struct.pack_into('>H', blk, 16, ptr)          # firstused
-        blk[18] = 0                                    # holes
-        blk[19] = 0                                    # pad
-        return blk
-
-    leaf0 = _build_leaf(halves[0], forw=leaf_fs[1], back=0)
-    leaf1 = _build_leaf(halves[1], forw=0, back=leaf_fs[0])
-    for fsb, blk in ((leaf_fs[0], leaf0), (leaf_fs[1], leaf1)):
-        f.seek(fsblock_to_offset(sb, part_offset, fsb))
-        f.write(bytes(blk))
-
-    # DA node: level 1, two entries, each naming the child block that precedes it.
-    node = bytearray(blocksize)
-    struct.pack_into('>I', node, 0, 0)                # forw
-    struct.pack_into('>I', node, 4, 0)                # back
-    struct.pack_into('>H', node, 8, XFS_DA_NODE_MAGIC)
-    struct.pack_into('>H', node, 10, 0)               # pad
-    struct.pack_into('>H', node, 12, len(halves))     # count
-    struct.pack_into('>H', node, 14, 1)               # level: 1 == above leaves
-    off = 16
-    for i, half in enumerate(halves):
-        struct.pack_into('>I', node, off, half[0][0])     # hashval of first entry
-        struct.pack_into('>I', node, off + 4, leaf_fs[i])      # before
-        off += 8
-    f.seek(fsblock_to_offset(sb, part_offset, node_fs))
-    f.write(bytes(node))
-
-    set_extents(inode, sb, [(0, node_fs, 1)])
-    inode['di_size'] = blocksize
-    return node_fs, list(leaf_fs)
