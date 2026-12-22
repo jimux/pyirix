@@ -95,8 +95,9 @@ class CrashInfo:
 def rle_decode(data: bytes) -> bytes:
     """Decode the IRIX dump RLE stream (vmdump.c ``compress_block`` inverse).
 
-    A non-zero byte is a literal; a zero byte is an escape followed by
-    ``(count, value)`` meaning ``count + 1`` copies of ``value``.
+    A non-zero byte is a literal.  A zero byte is an escape: ``00 00`` is one
+    zero byte and carries no value byte (the compressor's ``count == 0`` case),
+    ``00 count value`` is ``count + 1`` copies of ``value``.
     """
     out = bytearray()
     i = 0
@@ -107,12 +108,17 @@ def rle_decode(data: bytes) -> bytes:
         if b != 0:
             out.append(b)
         else:
-            if i + 1 >= n:
+            if i >= n:
                 break
             count = data[i]
-            value = data[i + 1]
-            i += 2
-            out += bytes([value]) * (count + 1)
+            i += 1
+            if count == 0:
+                out.append(0)
+                continue
+            if i >= n:
+                break
+            out += bytes([data[i]]) * (count + 1)
+            i += 1
     return bytes(out)
 
 
