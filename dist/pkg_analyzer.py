@@ -36,7 +36,7 @@ EXTRACT_BASE = PROJECT_ROOT / "software_library" / "extraced_irix_cds"
 
 # Import functions from pyirix submodules
 from pyirix.dist.analyzer import parse_idb_subsystems, extract_deps_from_spec
-from pyirix.dist.idb import SUBSYS_PATTERN, SUBSYS_RE
+from pyirix.dist.idb import SUBSYS_PATTERN, SUBSYS_RE, parse_line
 
 
 # ── Data classes ──────────────────────────────────────────────────
@@ -440,47 +440,21 @@ def parse_idb_hardware(idb_text, target):
         'target_files': 0, 'target_size': 0,
     })
 
-    mach_re = re.compile(r'mach\(([^)]*)\)')
-    size_re = re.compile(r'(?<![a-z])size\((\d+)\)')
+    mach_re = re.compile(r'(?<!\w)mach\(([^)]*)\)')
 
     for line in idb_text.split('\n'):
-        line = line.strip()
-        if not line:
+        entry = parse_line(line)
+        if entry is None or not entry.subsystem:
             continue
-        parts = line.split()
-        if len(parts) < 7:
-            continue
-        entry_type = parts[0]
-        if entry_type not in ('d', 'f', 'l', 'c', 'b', 'p'):
-            continue
-
-        subsystem = parts[-1]
-        # Validate subsystem name format
-        if '.' not in subsystem:
-            # Last field isn't a subsystem — try field 6 (0-indexed)
-            subsystem = parts[6]
-            if '.' not in subsystem:
-                continue
-
-        info = subsystems[subsystem]
+        info = subsystems[entry.subsystem]
         info['total_files'] += 1
+        info['total_size'] += entry.size
 
-        # Extract size
-        rest = ' '.join(parts[7:])
-        size_m = size_re.search(rest)
-        file_size = int(size_m.group(1)) if size_m else 0
-        info['total_size'] += file_size
-
-        # Check mach() restriction
-        mach_m = mach_re.search(rest)
-        if mach_m:
-            if eval_mach_expr(mach_m.group(1), target):
-                info['target_files'] += 1
-                info['target_size'] += file_size
-        else:
-            # No mach() restriction — file is for all platforms
+        # Without a mach() restriction the file is for all platforms
+        mach_m = mach_re.search(line)
+        if not mach_m or eval_mach_expr(mach_m.group(1), target):
             info['target_files'] += 1
-            info['target_size'] += file_size
+            info['target_size'] += entry.size
 
     # Determine fully_excluded
     result = {}

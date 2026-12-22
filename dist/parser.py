@@ -785,19 +785,26 @@ class Corpus:
             )
         return None
 
+    class _AnyName:
+        """Holds every name: see hw_restricted in conflicts()."""
+        def __contains__(self, name):
+            return True
+
     def conflicts(self, hw: HardwareConfig) -> SubsystemConflictReport:
         """Compute all conflicts for the given hardware config.
 
         For each subsystem in selected_subsystems():
           1. hw_excluded  — IDB hw analysis shows zero target files
-          2. hw_restricted — hw_expr text expression fails for this hw
+          2. hw_restricted — a hardware test in hw_expr fails for this hw.
+             The names in it do not count: the expression told SGI's packaging
+             tool which build products go in (eoe.sw.gfx has "!noship &&
+             (gfx_eoe.sw.dso || ...)"), and those names never ship.
           3. missing_prereq — a binary prereq's subsystem not in corpus
           4. version_range — installed prereq version outside [min_ver, max_ver]
 
         Returns SubsystemConflictReport with all conflicts + the derived keep_set.
         """
         tc = hw.as_target_config()
-        all_sub_names = set(self._subsystems.keys())
         selected = self.selected_subsystems(hw)
 
         # Build hw-exclusion cache by running parse_idb_hardware on each
@@ -834,7 +841,7 @@ class Corpus:
 
             # ── 2. hw_restricted ─────────────────────────────────────────
             if sub.hw_expr:
-                parser = DepExprParser(all_sub_names, tc)
+                parser = DepExprParser(self._AnyName(), tc)
                 if not parser.evaluate(sub.hw_expr):
                     conflicts_list.append(Conflict(
                         subsystem=sub_name,
