@@ -30,8 +30,8 @@ def entries(names):
     return short(len(names)) + b''.join(entry(n) for n in names)
 
 
-def make_spec(typ, images, product='prod', attrs=('mGFXBOARD=MGRAS',)):
-    """images: {image: {subsystem: [prereq group, ...]}}"""
+def make_spec(typ, images, product='prod', attrs=('mGFXBOARD=MGRAS',), replaces=b''):
+    """images: {image: {subsystem: [prereq group, ...]}}, replaces: one more entry"""
     out = b'pd001V630P00' + short(0x07c4) + short(1) + short(0x07c3) + b'\0\0'
     out = out[:20] + bytes([typ]) + text(product) + text('A product') + b'P5' + long(1)
     out += short(0)
@@ -48,7 +48,7 @@ def make_spec(typ, images, product='prod', attrs=('mGFXBOARD=MGRAS',)):
             out += long(0) + long(0) + long(len(subs))
         for name, groups in subs.items():
             out += short(0x0852) + text(name) + text('A subsystem') + text('') + long(0)
-            out += entries(['maint*.prod_sw.' + name])
+            out += short(1 + bool(replaces)) + entry('maint*.prod_sw.' + name) + replaces
             out += short(len(groups)) + b''.join(map(entries, groups)) + short(0)
             if typ > 5:
                 out += entries(['other.sw.' + name])
@@ -104,3 +104,16 @@ def test_one_satisfied_group_is_enough(tmp_path):
 
 def test_half_a_group_is_not_enough(tmp_path):
     assert corpus(tmp_path, ('prod', GROUPS), ('a', [])) == [('missing_prereq', 'b.sw.x')]
+
+
+@pytest.mark.parametrize('replaced, conflicts', [
+    (entry('old.sw32.x', 0, 99), []),
+    (entry('old.sw32.x', 0, 4), [('missing_prereq', 'old.sw32.x')]),
+    (entry('else.sw32.x', 0, 99), [('missing_prereq', 'old.sw32.x')])])
+def test_a_replacement_satisfies_the_prereq(tmp_path, monkeypatch, replaced, conflicts):
+    # new.sw.x replaces versions 0..99 of old.sw32.x; prod asks for 5 or later
+    monkeypatch.setitem(globals(), 'entries', lambda names: short(len(names)) + b''.join(
+        entry(n, 5) for n in names))
+    (tmp_path / 'new').write_bytes(make_spec(8, {'sw': {'x': []}}, 'new', (), replaced))
+    (tmp_path / 'new.idb').write_text('f 0444 root sys usr/new new new.sw.x sum(1) size(2)\n')
+    assert corpus(tmp_path, ('prod', [['old.sw32.x']])) == conflicts

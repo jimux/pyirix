@@ -29,6 +29,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 # Import from pyirix submodules
 from pyirix.dist.analyzer import parse_idb_subsystems
+from pyirix.dist.idb import SUBSYS_RE
 from pyirix.dist.pkg_analyzer import (
     DepExprParser, TARGET_CONFIGS, TargetConfig,
     parse_idb_hardware,
@@ -69,6 +70,8 @@ class Subsystem:
     dist_source: str    # path of the dist dir/file it came from
     # Alternatives: the subsystem can be installed if one group is satisfied.
     prereq_groups: list = field(default_factory=list)   # list[list[Prereq]]
+    # Older subsystems (and versions of them) that this one takes the place of.
+    replaces: list = field(default_factory=list)        # list[Prereq]
 
 
 @dataclass
@@ -148,7 +151,6 @@ _SKIP_EXT = frozenset({
 
 # Subsystem name: product.type.component  (e.g. "eoe.sw.base", "c++_eoe.sw.lib")
 # The product name may contain '+' (e.g. "c++_eoe").
-_SUBSYS_RE = re.compile(r'^[a-zA-Z_][a-zA-Z0-9_+]*\.[a-z]+\.[a-zA-Z_][a-zA-Z0-9_]*$')
 
 # Text dep expression keywords that flag a hw-restriction expression
 _DEP_KEYWORDS = (b'&&', b'||', b'noship', b'CPUBOARD', b'DMODE',
@@ -366,7 +368,7 @@ def parse_spec(data: bytes, source: str = "") -> list:
 
                 # Replace entries — MUST be parsed before reading the skip short
                 nreplace = rdr.read_short()
-                _replace_entries = _parse_entry_list(rdr, nreplace)
+                replaces = _parse_entry_list(rdr, nreplace)
 
                 # Prereq groups: one of them must be satisfied as a whole
                 groups = [_parse_entry_list(rdr, rdr.read_short())
@@ -422,6 +424,7 @@ def parse_spec(data: bytes, source: str = "") -> list:
                     hw_expr=hw_expr,
                     dist_source=source,
                     prereq_groups=prereq_groups,
+                    replaces=[Prereq(*e) for e in replaces if all(e[:3])],
                 ))
 
         return subsystems
@@ -454,14 +457,14 @@ def _parse_idb_text(idb_text: str) -> dict:
             continue
 
         # Try column 6 first, then scan remaining fields
-        if _SUBSYS_RE.match(parts[6]):
+        if SUBSYS_RE.match(parts[6]):
             package = parts[6]
             rest = ' '.join(parts[7:])
         else:
             package = None
             rest_start = 7
             for k in range(7, len(parts)):
-                if _SUBSYS_RE.match(parts[k]):
+                if SUBSYS_RE.match(parts[k]):
                     package = parts[k]
                     rest_start = k + 1
                     break
@@ -757,6 +760,13 @@ class Corpus:
         needs = prereq.subsystem_name
         installed = self._subsystems.get(needs)
         if installed is None:
+            # 6.5's eoe.sw.gfx stands in for the eoe.sw32.gfx of 6.2, which
+            # il_eoe.sw.c++ on the same CDs still asks for.
+            for sub in self._subsystems.values():
+                for old in sub.replaces:
+                    if (old.subsystem_name == needs and old.min_ver <= prereq.max_ver
+                            and old.max_ver >= prereq.min_ver):
+                        return None
             return Conflict(
                 subsystem=sub_name,
                 kind='missing_prereq',

@@ -36,6 +36,7 @@ EXTRACT_BASE = PROJECT_ROOT / "software_library" / "extraced_irix_cds"
 
 # Import functions from pyirix submodules
 from pyirix.dist.analyzer import parse_idb_subsystems, extract_deps_from_spec
+from pyirix.dist.idb import SUBSYS_PATTERN, SUBSYS_RE
 
 
 # ── Data classes ──────────────────────────────────────────────────
@@ -299,8 +300,6 @@ class DepExprParser:
         literal: bare word (e.g., "noship")
     """
 
-    _SUBSYS_RE = re.compile(
-        r'^[a-zA-Z_][a-zA-Z0-9_+]*\.[a-z]+\.[a-zA-Z_][a-zA-Z0-9_]*$')
     _VAR_TEST_RE = re.compile(r'^[A-Z][A-Z0-9_]*[!=]+')
 
     def __init__(self, available_subsystems, target):
@@ -416,7 +415,7 @@ class DepExprParser:
         if self._VAR_TEST_RE.match(tok):
             return _eval_single_test(tok, self.target)
         # Subsystem reference: product.type.subsystem
-        if self._SUBSYS_RE.match(tok):
+        if SUBSYS_RE.match(tok):
             return tok in self.available
         # Special literal: "noship" is always False
         if tok.lower() == 'noship':
@@ -1356,8 +1355,7 @@ def _extract_deps_from_bytes(data: bytes) -> list:
     if len(current) >= 8:
         text_regions.append((start, ''.join(current)))
 
-    subsys_pattern = re.compile(
-        r'[a-zA-Z_][a-zA-Z0-9_]*\.[a-z]+\.[a-zA-Z_][a-zA-Z0-9_]*')
+    subsys_pattern = re.compile(SUBSYS_PATTERN)
     for offset, text in text_regions:
         matches = subsys_pattern.findall(text)
         if matches:

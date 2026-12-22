@@ -23,6 +23,8 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+from pyirix.dist.idb import SUBSYS_PATTERN, SUBSYS_RE
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 EXTRACT_BASE = PROJECT_ROOT / "software_library" / "extraced_irix_cds"
 
@@ -83,9 +85,6 @@ def find_dist_dirs():
     return results
 
 
-_SUBSYS_RE = re.compile(r'^[a-zA-Z_][a-zA-Z0-9_+]*\.[a-z]+\.[a-zA-Z_][a-zA-Z0-9_]*$')
-
-
 def parse_idb_subsystems(idb_path):
     """Parse an .idb file and extract subsystem names.
 
@@ -113,14 +112,14 @@ def parse_idb_subsystems(idb_path):
                     continue
 
                 # Try canonical position 6 first
-                if _SUBSYS_RE.match(parts[6]):
+                if SUBSYS_RE.match(parts[6]):
                     package = parts[6]
                     rest_start = 7
                 else:
                     # Older format: subsystem is appended after attribute tokens
                     package = None
                     for i in range(7, len(parts)):
-                        if _SUBSYS_RE.match(parts[i]):
+                        if SUBSYS_RE.match(parts[i]):
                             package = parts[i]
                             rest_start = i + 1
                             break
@@ -203,7 +202,7 @@ def extract_deps_from_spec(spec_path):
 
     # Extract dependency expressions containing subsystem names
     # Pattern: product.type.subsystem (three dot-separated parts)
-    subsys_pattern = re.compile(r'[a-zA-Z_][a-zA-Z0-9_]*\.[a-z]+\.[a-zA-Z_][a-zA-Z0-9_]*')
+    subsys_pattern = re.compile(SUBSYS_PATTERN)
 
     for offset, text in text_regions:
         matches = subsys_pattern.findall(text)
