@@ -123,9 +123,10 @@ def _parse_mode(s: str) -> int:
 # (e.g. the "-debug" subsystem suffix on 6.5.5 Overlays media), so `-` joins
 # `\w`/`+` in the continuation classes -- without it those lines fall through
 # with subsystem="" and archive_of_entry() misidentifies the archive.
-_SUBSYS_RE = re.compile(
-    r"^[a-zA-Z0-9_][\w+-]*(?:\.[\w+-]+){2,}$"
-)
+# The bundle may hold digits (sw64, 3d), but is never a number: websetup's
+# lines carry the version 3.1.1.
+SUBSYS_PATTERN = r"[\w+-]+\.\d*[A-Za-z_][\w+-]*\.[\w+-]+"
+SUBSYS_RE = re.compile("^" + SUBSYS_PATTERN + "$")
 
 
 def parse_line(line: str) -> IDBEntry | None:
@@ -183,7 +184,7 @@ def parse_line(line: str) -> IDBEntry | None:
     # as positional (archive_path is the first non-subsystem plain).
     subsystem_idx = None
     for i, tok in enumerate(plain):
-        if _SUBSYS_RE.match(tok):
+        if SUBSYS_RE.match(tok):
             subsystem_idx = i
             entry.subsystem = tok
             break

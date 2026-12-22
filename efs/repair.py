@@ -45,12 +45,8 @@ def verify_checksum(f, part_offset):
     return (stored == computed, stored, computed)
 
 
-def iter_owned_extents(f, part_offset, sb):
-    """Yield (inode, first block, length) for every block a file holds.
-
-    Covers data blocks and the blocks of indirect extent tables, for regular
-    files, directories and symlinks; other types keep no blocks.
-    """
+def iter_used_inodes(f, part_offset, sb):
+    """Yield (inode, mode) for every inode in use, reading a table at a time."""
     cgisize = sb['fs_cgisize']
     for cg in range(sb['fs_ncg']):
         f.seek(part_offset + (sb['fs_firstcg'] + cg * sb['fs_cgfsize'])
@@ -59,16 +55,26 @@ def iter_owned_extents(f, part_offset, sb):
         for i in range(len(table) // EFS_INODE_SIZE):
             pos = i * EFS_INODE_SIZE
             mode = (table[pos] << 8) | table[pos + 1]
-            if mode == 0 or mode & S_IFMT not in (S_IFREG, S_IFDIR, S_IFLNK):
-                continue
-            ino = cg * cgisize * EFS_INOPBB + i
-            inode = read_inode(f, part_offset, sb, ino)
-            extents = list(get_all_extents(f, part_offset, inode))
-            if inode['numextents'] > EFS_MAX_EXTENTS and inode['extents']:
-                # ex_offset of the first entry: how many of the 12 are in use
-                extents += inode['extents'][:inode['extents'][0]['offset']]
-            for e in extents:
-                yield ino, e['bn'], e['length']
+            if mode:
+                yield cg * cgisize * EFS_INOPBB + i, mode
+
+
+def iter_owned_extents(f, part_offset, sb):
+    """Yield (inode, first block, length) for every block a file holds.
+
+    Covers data blocks and the blocks of indirect extent tables, for regular
+    files, directories and symlinks; other types keep no blocks.
+    """
+    for ino, mode in iter_used_inodes(f, part_offset, sb):
+        if mode & S_IFMT not in (S_IFREG, S_IFDIR, S_IFLNK):
+            continue
+        inode = read_inode(f, part_offset, sb, ino)
+        extents = list(get_all_extents(f, part_offset, inode))
+        if inode['numextents'] > EFS_MAX_EXTENTS and inode['extents']:
+            # ex_offset of the first entry: how many of the 12 are in use
+            extents += inode['extents'][:inode['extents'][0]['offset']]
+        for e in extents:
+            yield ino, e['bn'], e['length']
 
 
 def data_ranges(sb):
@@ -245,6 +251,25 @@ def check_efs(f):
     else:
         n = len(read_dir_entries(f, part_offset, sb, root))
         r.add('PASS', 'root_inode', f"root directory readable ({n} entries)")
+
+    used, bad_dirs = 0, []
+    for ino, mode in iter_used_inodes(f, part_offset, sb):
+        used += 1
+        if mode & S_IFMT != S_IFDIR:
+            continue
+        inode = read_inode(f, part_offset, sb, ino)
+        if inode['size'] != EFS_BLOCK_SIZE * sum(
+                e['length'] for e in get_all_extents(f, part_offset, inode)):
+            bad_dirs.append(ino)
+    if bad_dirs:
+        r.add('FAIL', 'dir_size', f"{len(bad_dirs)} folders whose size does not "
+              f"cover their blocks (first: inode {bad_dirs[0]})")
+    else:
+        r.add('PASS', 'dir_size', "the size of every folder covers its blocks")
+    free = sb['fs_ncg'] * sb['fs_cgisize'] * EFS_INOPBB - used - 2
+    if sb['fs_tinode'] != free:
+        r.add('WARN', 'free_inodes', f"superblock counts {sb['fs_tinode']} free "
+              f"inodes, there are {free}")
 
     used_but_free, lost, _have, _want = compare_bitmap(f, part_offset, sb)
     if used_but_free:
