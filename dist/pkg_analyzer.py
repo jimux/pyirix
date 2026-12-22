@@ -814,7 +814,7 @@ class InstSimulator:
 
 # ── Spec File Parser ─────────────────────────────────────────────
 # TODO(pyirix): The binary cursor-reader pattern (_SpecReader) is independently
-# implemented in dist/parser.py and dist/patch.py (_R class). Consolidate into
+# implemented in dist/parser.py. Consolidate into
 # a shared utility when the interfaces converge.
 
 class SpecFileParser:
