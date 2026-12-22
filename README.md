@@ -83,7 +83,6 @@ In-depth guides live in [`docs/`](docs/). Each subpackage's full API, usage, CLI
 | `pyirix.dist.idb` | Structured `.idb` manifest parser (`IDB`/`IDBEntry`) |
 | `pyirix.dist.archive` | Extract files from `.sw` archives (LZW/`compress` aware) |
 | `pyirix.dist.audit` | Cross-check installed files on a disk against `.idb` manifests |
-| `pyirix.dist.patch` | Fix the malformed `motif_eoe.sw64.uil` spec record |
 | `pyirix.debug.dwarf` | From-scratch SGI MIPS_DWARF2 parser (structs/funcs/vars) |
 | `pyirix.debug.disasm` | Disassemble a kernel function by name |
 | `pyirix.debug.mips_disasm` | Capstone MIPS64/BE wrapper with hardware annotations |

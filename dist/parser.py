@@ -159,7 +159,7 @@ _DEP_KEYWORDS = (b'&&', b'||', b'noship', b'CPUBOARD', b'DMODE',
 
 # ── Cursor-based binary reader (mirrors specfile.c field-by-field) ─────────────
 # TODO(pyirix): The _SpecReader pattern is independently implemented in
-# dist/pkg_analyzer.py (SpecFileParser) and dist/patch.py (_R class).
+# dist/pkg_analyzer.py (SpecFileParser).
 # Consolidate into a shared utility when the interfaces converge.
 
 class _SpecReader:

@@ -24,7 +24,6 @@ Two parsers exist deliberately: `parser.parse_spec` follows the length-prefixed 
 | `idb` | Structured `.idb` parser → `IDB`/`IDBEntry` objects |
 | `audit` | Cross-check installed files on a disk against `.idb` manifests |
 | `archive` | Extract files out of `.sw` archives using `.idb` offsets |
-| `patch` | Fix the malformed `motif_eoe.sw64.uil` spec record |
 
 ## Cataloging and parsing
 
@@ -165,5 +164,4 @@ python -m pyirix.dist.media_walker IMAGE -o OUTDIR --validate               # re
 python -m pyirix.dist.idb     <file.idb> [--json] [--subsystem NAME] [--files-only]
 python -m pyirix.dist.archive --idb F.idb --sw F.sw --out DIR [--subsystem NAME]
 python -m pyirix.dist.audit   --disk disk.qcow2 --dist-image EFS.img [--missing-only]
-python -m pyirix.dist.patch   <motif_eoe_spec> [--verify] [--dry-run]
 ```
