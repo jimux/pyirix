@@ -18,12 +18,13 @@ from .config import (
 from .prom_format import (
     NON_MIPS_FORMATS, FORMAT_SN_CONTAINER, FORMAT_SHDR, FORMAT_IO4_JFK4,
     FORMAT_IO4_JKSW, FORMAT_MIPS_VECTOR, FORMAT_MIPS_VECTOR_SWAPPED,
-    JFK4_CODE_OFFSET,
-    detect_prom_format, describe_prom_format,
+    FORMAT_UNKNOWN, JFK4_CODE_OFFSET,
+    detect_prom_format, is_mips_vector, describe_prom_format,
     shdr_flash_offset, SHDRSegment, parse_shdr_segments, SHDR_SEG_BODY_OFF,
     jfk4_load_address, jfk4_code_size,
     parse_jksw, jksw_entry_segment, swap_words16,
 )
+from .io4 import locate_jksw_segments
 from .prom_compress import (
     DecompressError, lzw_decompress, rle_decompress,
 )
@@ -286,35 +287,14 @@ def detect_endianness(data: bytes) -> str:
     SGI PROMs are natively big-endian. Some dumps may be byte-swapped
     due to EPROM programmer quirks.
     """
-    if len(data) < 4:
-        return "big"
-
-    # Check for common MIPS instruction patterns at offset 0
-    # Big-endian MIPS instructions have opcode in high bits
-    word = struct.unpack(">I", data[0:4])[0]
-    opcode = (word >> 26) & 0x3f
-
-    # Common PROM start opcodes (big-endian):
-    # 0x00 = SPECIAL (including NOP)
-    # 0x04 = BEQ
-    # 0x05 = BNE
-    # 0x08 = ADDI
-    # 0x0f = LUI
-    # 0x10 = COP0
-    valid_big_opcodes = {0x00, 0x04, 0x05, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10}
-
-    if opcode in valid_big_opcodes:
-        return "big"
-
-    # Try byte-swapped interpretation
-    word_swap = struct.unpack("<I", data[0:4])[0]
-    opcode_swap = (word_swap >> 26) & 0x3f
-
-    if opcode_swap in valid_big_opcodes:
+    fmt = detect_prom_format(data)
+    if fmt == FORMAT_MIPS_VECTOR_SWAPPED:
         return "little"
-
-    # Default to big-endian
-    return "big"
+    if fmt != FORMAT_UNKNOWN:
+        return "big"
+    # Not a format we know: only a reset vector that appears when every word is
+    # swapped is evidence for a swapped dump.
+    return "little" if is_mips_vector(normalize_data(data, "little")) else "big"
 
 
 def extract_part_number(filename: str) -> Optional[str]:
@@ -646,16 +626,15 @@ def extract_prom_code(data: bytes, endian: str = "big") -> PromCodeImage:
             raise ValueError(
                 "IO4 'JKSW' image: segment table absent or invalid")
         seg = jksw_entry_segment(segs)
-        if seg is None or seg.length <= 0 or seg.offset + seg.length > len(data):
-            raise ValueError(
-                "IO4 'JKSW' image: entry segment 0x{:x}+0x{:x} is invalid or "
-                "runs past EOF (truncated?)".format(
-                    seg.offset if seg else 0, seg.length if seg else 0))
-        code = data[seg.offset:seg.offset + seg.length]
+        # The offsets in the table are not where a promcvt file has its bytes;
+        # the checksum of each segment tells (see io4.py).
+        _layout, offsets = locate_jksw_segments(data, segs)
+        offset = offsets[segs.index(seg)]
+        code = data[offset:offset + seg.length]
         base = prom_code_base(seg.start_address)
         note = ("IO4 'JKSW' image: {} segment(s); entry type 0x{:x}, off "
                 "0x{:x}, size 0x{:x}, start 0x{:016x}, base 0x{:08x}").format(
-                    len(segs), seg.type, seg.offset, seg.length,
+                    len(segs), seg.type, offset, seg.length,
                     seg.start_address, base)
         # The MASTER segment is uncompressed; the per-CPU images (R4000/TFP/
         # R10000) carry SFLAG_LZW. Decode them here so the compressed segments
@@ -676,7 +655,7 @@ def extract_prom_code(data: bytes, endian: str = "big") -> PromCodeImage:
                 len(decoded), sum(len(x) for x in decoded))
         if endian != "big":
             code = normalize_data(code, endian)
-        return PromCodeImage(code, base, seg.offset, seg.length, False, None,
+        return PromCodeImage(code, base, offset, seg.length, False, None,
                              note, FORMAT_IO4_JKSW)
     if fmt == FORMAT_MIPS_VECTOR_SWAPPED:
         # A raw flash dump of a classic MIPS PROM, stored 16-bit word-swapped

@@ -309,7 +309,7 @@ def _decode_segment(comp: int, stored: bytes) -> bytes:
     raise DecompressError("unknown compression bits 0x{:x}".format(comp))
 
 
-def _locate_jksw_segments(data: bytes, segs: List[JKSWSegment]) -> tuple:
+def locate_jksw_segments(data: bytes, segs: List[JKSWSegment]) -> tuple:
     """Find where each segment's stored bytes are; return (layout, offsets).
 
     Two layouts exist: ``packed`` (``promcvt write_bin``: bytes packed from
@@ -337,7 +337,8 @@ def _locate_jksw_segments(data: bytes, segs: List[JKSWSegment]) -> tuple:
         return "seg_offset", table
     raise ValueError(
         "IO4 'JKSW' image: the segment table validates under neither the "
-        "packed (0x{:x}) nor the seg_offset layout".format(IO4_SEGINFO_END))
+        "packed (0x{:x}) nor the seg_offset layout "
+        "(damaged, or a segment runs past EOF)".format(IO4_SEGINFO_END))
 
 
 def _jksw_segments(data: bytes) -> List[IO4Segment]:
@@ -345,7 +346,7 @@ def _jksw_segments(data: bytes) -> List[IO4Segment]:
     if hdr is None:
         raise ValueError("IO4 'JKSW' image: header/segment table invalid")
     segs = hdr["segments"]
-    layout, offsets = _locate_jksw_segments(data, segs)
+    layout, offsets = locate_jksw_segments(data, segs)
     if layout == "packed":
         end = offsets[-1] + segs[-1].length
         if end != len(data):
