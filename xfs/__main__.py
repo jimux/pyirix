@@ -407,7 +407,7 @@ def cmd_repair(args):
             for finding in report:
                 print(f"  [{finding.level}] {finding.code}: {finding.msg}")
             print(f"\n{report.summary()} — "
-                  f"{'OK' if report.ok else ('REPAIRABLE' if report.repairable else 'UNREPAIRABLE')}")
+                  f"{'OK' if report.ok else 'REPAIRABLE' if report.repairable else 'NOT JUDGED, log pending' if not report.judged else 'UNREPAIRABLE'}")
             return 0 if report.ok else 1
         report, actions = repair_xfs(f, part_offset, dry_run=False)
         for finding in report:
@@ -416,7 +416,7 @@ def cmd_repair(args):
             mark = 'fixed' if result.get('changed') else 'no-op'
             print(f"  -> {name} [{mark}]: {result['reason']}")
         after = check_xfs(f, part_offset)
-        print(f"\nafter repair: {after.summary()} — {'OK' if after.ok else 'still failing'}")
+        print(f"\nafter repair: {after.summary()} — {'OK' if after.ok else 'still failing' if after.judged else 'NOT JUDGED, log pending'}")
         return 0 if after.ok else 1
 
 
