@@ -3205,15 +3205,17 @@ def run_preflight(dist_dirs: list) -> bool:
     """Run pre-flight analysis on dist directories.
 
     Called from combine_dist.py before building or checking.
-    Returns True if safe to combine.
+    Returns True if safe to combine, False also when there was nothing to judge.
     """
     scanner = CDScanner()
     cds = [scanner.scan_directory(Path(d), name=name)
            for name, d in dist_dirs]
 
     if not any(cd.products for cd in cds):
-        # No spec files parsed -- skip analysis silently
-        return True
+        print("Pre-flight analysis: no product found in "
+              + (", ".join(str(d) for _, d in dist_dirs) or "an empty list"),
+              file=sys.stderr)
+        return False
 
     analyzer = ConflictAnalyzer()
     report = analyzer.analyze(cds)
