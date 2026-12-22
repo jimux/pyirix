@@ -64,11 +64,7 @@ python -m pyirix.efs.reader extract Foundation1.img /tmp/out [--path dist]
 
 ## Bulk extraction (`pyirix.efs.extract`)
 
-A driver over a fixed 16-entry manifest of known IRIX CD images, used to populate `software_library/extraced_irix_cds/`. It dispatches per entry to one of four extractors — raw EFS, EFS `install/`-remapped-to-`dist/`, `tar.gz`, or nested-tar (`--strip-components`) — and skips work that is already done (detected by a populated `dist/`).
-
-```python
-from pyirix.efs.extract import extract_cd_set   # convenience entry used by tooling
-```
+A driver over a fixed 16-entry manifest of known IRIX CD images, used to populate `software_library/extraced_irix_cds/`. It dispatches per entry to one of four extractors — raw EFS, EFS `install/`-remapped-to-`dist/`, `tar.gz`, or nested-tar (`--strip-components`) — and skips work that is already done (detected by a populated `dist/`; a CD is extracted as `NAME.part` and renamed when it is complete). `QEMU_SGI_SOFTWARE_LIBRARY` names the library, otherwise it is `software_library/` of the workspace.
 
 ```bash
 python -m pyirix.efs.extract --check            # report which manifest entries are extracted / missing

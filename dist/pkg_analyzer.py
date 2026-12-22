@@ -31,8 +31,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-EXTRACT_BASE = PROJECT_ROOT / "software_library" / "extraced_irix_cds"
+from pyirix.library import software_library
+
+EXTRACT_BASE = software_library() / "extraced_irix_cds"
 
 # Import functions from pyirix submodules
 from pyirix.dist.analyzer import parse_idb_subsystems, extract_deps_from_spec
@@ -1329,7 +1330,7 @@ class PackageDatabase:
     contents never change.
     """
 
-    DEFAULT_PATH = PROJECT_ROOT / "software_library" / "irix_packages.db"
+    DEFAULT_PATH = software_library() / "irix_packages.db"
 
     def __init__(self, db_path=None):
         self.db_path = Path(db_path) if db_path else self.DEFAULT_PATH
@@ -2705,7 +2706,7 @@ def cmd_db(args):
     db = PackageDatabase()
     try:
         if args.scan_all:
-            sw_lib = PROJECT_ROOT / "software_library"
+            sw_lib = software_library()
             img_files = sorted(
                 p for p in sw_lib.rglob("*.img")
                 if not p.name.startswith('.')
@@ -3027,7 +3028,7 @@ def cmd_build_dist(args):
         return 1
 
     # Step 2: Find image files on disk
-    sw_lib = PROJECT_ROOT / "software_library"
+    sw_lib = software_library()
     image_paths = []
     for md5, filename, prods in result.selected_images:
         found = list(sw_lib.rglob(filename))

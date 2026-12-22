@@ -24,9 +24,9 @@ from collections import defaultdict
 from pathlib import Path
 
 from pyirix.dist.idb import SUBSYS_PATTERN, SUBSYS_RE
+from pyirix.library import software_library
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-EXTRACT_BASE = PROJECT_ROOT / "software_library" / "extraced_irix_cds"
+EXTRACT_BASE = software_library() / "extraced_irix_cds"
 
 # CD display names for nice output
 CD_NAMES = {
