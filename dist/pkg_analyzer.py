@@ -1340,11 +1340,8 @@ class PackageDatabase:
 
     Stores product/subsystem/dependency metadata keyed by MD5 hash of
     image files. Enables instant lookups on repeat scans since image
-    contents never change. What an older scanner found is scanned again.
+    contents never change.
     """
-
-    #: Raise this whenever a change makes the scan of the same image give other results.
-    SCAN_VERSION = 1
 
     DEFAULT_PATH = PROJECT_ROOT / "software_library" / "irix_packages.db"
 
@@ -1395,6 +1392,10 @@ class PackageDatabase:
             with self.conn:
                 self.conn.execute("ALTER TABLE images ADD COLUMN "
                                   "scan_version INTEGER NOT NULL DEFAULT 0")
+
+    #: Raise this whenever a change makes the scan of the same image give other results.
+    #: What an older scanner found is scanned again.
+    SCAN_VERSION = 1
 
     def is_current(self, md5_hash: str) -> bool:
         return self.conn.execute(
