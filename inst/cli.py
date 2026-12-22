@@ -74,7 +74,9 @@ class _State:
         self.sources: list[str] = []
         self.r_target: str | None = None
         self.u_action: str | None = None
-        self.selections: list[str] = []
+        self.selections: list[str] = []      # -I: install
+        self.keep: list[str] = []            # -K: leave as it is
+        self.remove: list[str] = []          # -R: remove
         self.preferences: list[str] = []
         self.dryrun = False
         self.flags: set[str] = set()
@@ -158,8 +160,12 @@ def _parse(argv: list[str]) -> tuple[_State, int | None]:
                 state.r_target = value
             elif ch == "u":
                 state.u_action = value
-            elif ch in ("I", "R", "K"):
+            elif ch == "I":
                 state.selections.append(value)
+            elif ch == "K":
+                state.keep.append(value)
+            elif ch == "R":
+                state.remove.append(value)
             elif ch == "V":
                 state.preferences.append(value)
             # -m/-F/-c/-P/-X/-Y: accepted on the stock surface, no M1 action.
@@ -172,6 +178,11 @@ def _parse(argv: list[str]) -> tuple[_State, int | None]:
         return state, 2
     i += 1
     return state, None
+
+
+def _unknown(media: MediaSource, names: list[str]) -> list[str]:
+    known = {p.name for p in media.products}
+    return [n for n in names if n not in known]
 
 
 def _print_list(media: MediaSource, selections: list[str]) -> None:
@@ -216,14 +227,26 @@ def main(argv: list[str] | None = None) -> int:
 
     if state.extension == "--list":
         _print_list(media, state.selections)
+        unknown = _unknown(media, state.selections)
+        if unknown:
+            sys.stderr.write(f"inst: not in {media.dist_dir}: {', '.join(unknown)}\n")
+            return 1
         return 0
 
     if state.extension == "--plan" or state.u_action == "plan":
+        if state.remove:
+            sys.stderr.write("inst (M1): a plan lists files to install only; "
+                             "-R (remove) is not supported\n")
+            return 2
+        products = state.selections or None
+        if state.keep:
+            products = [n for n in (state.selections or [p.name for p in media.products])
+                        if n not in state.keep]
         try:
             plan = build_plan(
                 media,
                 target=state.r_target or "tree",
-                products=state.selections or None,
+                products=products,
             )
         except ValueError as exc:
             sys.stderr.write(f"inst: {exc}\n")
