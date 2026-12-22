@@ -68,7 +68,9 @@ class CDInfo:
 class VersionConflict:
     product_name: str
     entries: list = field(default_factory=list)  # [(cd_name, version_ts, spec_filename)]
-    resolution: str = ""  # "overlay_supersedes" | "same_version" | "conflict"
+    # "overlay_supersedes" | "newer_supersedes" | "same_version" | "conflict" |
+    # "unknown" (no version is known, so nobody can say)
+    resolution: str = ""
 
 
 @dataclass
@@ -93,7 +95,13 @@ class ConflictReport:
     prerequisite_gaps: list = field(default_factory=list)
     family_mismatches: list = field(default_factory=list)
     recommendations: list = field(default_factory=list)
+    empty_cds: list = field(default_factory=list)  # names; no product was found
     safe_to_combine: bool = True
+
+    @property
+    def unknown(self) -> list:
+        """Products on several CDs of which no version is known."""
+        return [c for c in self.version_conflicts if c.resolution == "unknown"]
 
     def print_summary(self):
         """Print a concise summary for integration with combine_dist.py."""
@@ -101,8 +109,14 @@ class ConflictReport:
                      if c.resolution == "conflict"]
         errors = [m for m in self.family_mismatches if m.severity == "error"]
 
+        if self.empty_cds:
+            print("  Pre-flight: no product found on " + ", ".join(self.empty_cds))
+        if self.unknown:
+            print("  Pre-flight: versions unknown for "
+                  + ", ".join(c.product_name for c in self.unknown))
         if not conflicts and not errors:
-            print("  Pre-flight: OK (no version conflicts)")
+            if self.safe_to_combine:
+                print("  Pre-flight: OK (no version conflicts)")
         else:
             print(f"  Pre-flight: {len(conflicts)} conflict(s), "
                   f"{len(errors)} error(s)")
@@ -1374,6 +1388,20 @@ class PackageDatabase:
             CREATE INDEX IF NOT EXISTS idx_subsystems_product ON subsystems(product_id);
             CREATE INDEX IF NOT EXISTS idx_dep_refs_product ON dep_references(product_id);
         """)
+        if not any(c[1] == "scan_version"
+                   for c in self.conn.execute("PRAGMA table_info(images)")):
+            with self.conn:
+                self.conn.execute("ALTER TABLE images ADD COLUMN "
+                                  "scan_version INTEGER NOT NULL DEFAULT 0")
+
+    #: Raise this whenever a change makes the scan of the same image give other results.
+    #: What an older scanner found is scanned again.
+    SCAN_VERSION = 1
+
+    def is_current(self, md5_hash: str) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM images WHERE md5_hash = ? AND scan_version = ?",
+            (md5_hash, self.SCAN_VERSION)).fetchone() is not None
 
     def compute_hash(self, path: Path) -> str:
         """Compute MD5 hash of a file, reading in 1MB chunks."""
@@ -1449,11 +1477,11 @@ class PackageDatabase:
             self.conn.execute(
                 "INSERT INTO images (md5_hash, filename, file_size, "
                 "scan_date, version_family, median_timestamp, "
-                "dominant_vcode, product_count) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "dominant_vcode, product_count, scan_version) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (md5_hash, filename, file_size, scan_date,
                  cd.version_family, cd.median_timestamp, dominant,
-                 len(cd.products))
+                 len(cd.products), self.SCAN_VERSION)
             )
             for p in cd.products:
                 cur = self.conn.execute(
@@ -1479,7 +1507,7 @@ class PackageDatabase:
         Returns (CDInfo, was_cached) tuple.
         """
         md5 = self.compute_hash(image_path)
-        cached = self.lookup(md5)
+        cached = self.lookup(md5) if self.is_current(md5) else None
         if cached:
             # Update path to actual location
             cached.path = image_path
@@ -1492,11 +1520,7 @@ class PackageDatabase:
 
     def is_cached(self, image_path: Path) -> bool:
         """Check if an image is already in the database."""
-        md5 = self.compute_hash(image_path)
-        row = self.conn.execute(
-            "SELECT 1 FROM images WHERE md5_hash = ?", (md5,)
-        ).fetchone()
-        return row is not None
+        return self.is_current(self.compute_hash(image_path))
 
     def list_images(self) -> list:
         """Return all scanned images with summary info."""
@@ -1562,7 +1586,9 @@ class ConflictAnalyzer:
                            for c in report.version_conflicts)
         has_errors = any(m.severity == "error"
                          for m in report.family_mismatches)
-        report.safe_to_combine = not has_conflicts and not has_errors
+        report.empty_cds = [cd.name for cd in cds if not cd.products]
+        not_judged = bool(report.unknown or report.empty_cds or not cds)
+        report.safe_to_combine = not (has_conflicts or has_errors or not_judged)
 
         # Generate recommendations
         if has_conflicts:
@@ -1573,7 +1599,11 @@ class ConflictAnalyzer:
             report.recommendations.append(
                 "Family mismatch errors -- CDs may be from different IRIX "
                 "releases. Verify CD labels match intended configuration.")
-        if not has_conflicts and not has_errors:
+        if not_judged:
+            report.recommendations.append(
+                "Not everything could be judged -- a CD without products or a "
+                "product without a version. Check these by hand.")
+        if report.safe_to_combine:
             report.recommendations.append(
                 "All version overlaps are normal (overlay supersedes foundation). "
                 "CD set is compatible.")
@@ -2528,7 +2558,13 @@ def cmd_analyze(args):
         print(f"  - {rec}")
 
     # Result
-    result = "SAFE TO COMBINE" if report.safe_to_combine else "CONFLICTS FOUND"
+    if report.safe_to_combine:
+        result = "SAFE TO COMBINE"
+    elif real_conflicts or any(m.severity == "error" for m in report.family_mismatches):
+        result = "CONFLICTS FOUND"
+    else:
+        result = "NOT JUDGED (no products or versions: " + ", ".join(
+            report.empty_cds + [c.product_name for c in report.unknown]) + ")"
     print(f"\nResult: {result}")
     if real_conflicts:
         print(f"  {len(real_conflicts)} product(s) have version conflicts")
@@ -2578,9 +2614,12 @@ def cmd_conflicts(args):
     real = [c for c in report.version_conflicts
             if c.resolution == "conflict"]
 
+    if report.empty_cds or report.unknown:
+        print("Not judged, no products or versions: " + ", ".join(
+            report.empty_cds + [c.product_name for c in report.unknown]))
     if not real:
         print("No version conflicts found.")
-        return 0
+        return 1 if report.empty_cds or report.unknown else 0
 
     print(f"{len(real)} version conflict(s):")
     for c in real:
@@ -2660,7 +2699,7 @@ def cmd_scan_image(args):
                 continue
 
             md5 = db.compute_hash(path)
-            was_cached = db.lookup(md5) is not None
+            was_cached = db.is_current(md5)
             print(f"Scanning: {path.name}"
                   f"{' (cached)' if was_cached else ''}")
             cd = db.scan_or_lookup(path)
@@ -2718,7 +2757,7 @@ def cmd_db(args):
             new = cached = failed = 0
             for p in img_files:
                 md5 = db.compute_hash(p)
-                if db.lookup(md5) is not None:
+                if db.is_current(md5):
                     cached += 1
                     continue
                 scanner = EFSImageScanner()
