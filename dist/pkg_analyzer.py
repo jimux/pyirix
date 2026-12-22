@@ -152,45 +152,6 @@ TARGET_CONFIGS = {
 }
 
 
-@dataclass
-class SubsystemRecord:
-    """A subsystem within a product, with dependency and hw info."""
-    name: str                        # e.g., "eoe.sw.base"
-    product: str                     # e.g., "eoe"
-    subsys_type: str                 # e.g., "sw"
-    total_files: int = 0
-    total_size: int = 0
-    target_files: int = 0            # Files matching target hw
-    target_size: int = 0
-    dep_expression: str = ""         # Raw dependency expression
-    hw_expression: str = ""          # Hardware restriction from spec
-    fully_excluded: bool = False     # True if 0 files match target
-    is_default: bool = False         # True if .sw (or .sw64 with 64bit)
-
-
-@dataclass
-class InstConflict:
-    """A conflict detected during inst simulation."""
-    conflict_type: str  # "missing_prereq", "hw_excluded", "hw_restricted"
-    subsystem: str      # Subsystem that has the conflict
-    detail: str         # Human-readable description
-    resolution: str     # Suggested resolution
-
-
-@dataclass
-class SimulationResult:
-    """Result of an inst simulation run."""
-    target: TargetConfig
-    target_name: str
-    total_products: int = 0
-    total_subsystems: int = 0
-    selected_subsystems: int = 0
-    hw_excluded_subsystems: int = 0
-    conflicts: list = field(default_factory=list)
-    install_size: int = 0            # Estimated install size for target
-    subsystem_records: list = field(default_factory=list)
-
-
 # ── inst Simulator: mach() Expression Evaluator ──────────────────
 
 def _target_get(target, varname):
@@ -479,326 +440,6 @@ def parse_idb_hardware(idb_text, target):
         result[subsys] = info
 
     return result
-
-
-def extract_subsystem_deps(spec_data):
-    """Extract per-subsystem dependency expressions from spec file bytes.
-
-    Scans for length-prefixed subsystem names followed by length-prefixed
-    dependency expressions containing operators (&&, ||) or known keywords
-    (noship, CPUBOARD, DMODE, GFXBOARD, MODE).
-
-    Returns dict: {subsystem_name: dep_expression_string}
-    """
-    if len(spec_data) < 20 or spec_data[:5] != b'pd001':
-        return {}
-
-    subsys_re = re.compile(
-        rb'^[a-zA-Z_][\w+]*\.\w+\.\w+$')
-    dep_indicators = (b'&&', b'||', b'noship', b'CPUBOARD', b'DMODE',
-                      b'GFXBOARD', b'MODE=', b'SUBGR', b'CPUARCH')
-
-    deps = {}
-
-    # Find all length-prefixed subsystem names (null-terminated after)
-    i = 20  # Skip header
-    while i < len(spec_data) - 2:
-        length = spec_data[i]
-        if 8 <= length <= 100 and i + 1 + length < len(spec_data):
-            candidate = spec_data[i + 1:i + 1 + length]
-            if (spec_data[i + 1 + length] == 0
-                    and all(0x20 <= b < 0x7f for b in candidate)
-                    and subsys_re.match(candidate)):
-                subsys_name = candidate.decode('ascii')
-
-                # Scan forward for dependency expression (up to 500 bytes)
-                search_start = i + 1 + length + 1
-                j = search_start
-                while j < min(search_start + 500, len(spec_data) - 2):
-                    dep_len = spec_data[j]
-                    if 8 <= dep_len <= 250 and j + 1 + dep_len <= len(spec_data):
-                        dep_candidate = spec_data[j + 1:j + 1 + dep_len]
-                        if all(0x20 <= b < 0x7f for b in dep_candidate):
-                            dep_text = dep_candidate.decode('ascii').strip()
-                            if any(ind in dep_candidate for ind in dep_indicators):
-                                deps[subsys_name] = dep_text
-                                break
-                            # Also check for bare subsystem refs as prereqs
-                            if re.match(
-                                    r'^[a-zA-Z_]\w*\.\w+\.\w+'
-                                    r'(\s*\|\|\s*[a-zA-Z_]\w*\.\w+\.\w+)*$',
-                                    dep_text):
-                                deps[subsys_name] = dep_text
-                                break
-                    j += 1
-
-                i = i + 1 + length + 1
-                continue
-        i += 1
-
-    return deps
-
-
-# ── inst Simulator: Core ─────────────────────────────────────────
-
-class InstSimulator:
-    """Simulates 'inst' keep * + install standard for conflict prediction.
-
-    Predicts inst conflicts before building a combined distribution image
-    by parsing spec and IDB files to check prerequisites and hardware
-    restrictions against a target system configuration.
-    """
-
-    def __init__(self, target_name, verbose=False):
-        if target_name not in TARGET_CONFIGS:
-            raise ValueError(
-                "Unknown target %r. Known: %s"
-                % (target_name, ", ".join(sorted(TARGET_CONFIGS))))
-        self.target_name = target_name
-        self.target = TARGET_CONFIGS[target_name]
-        self.verbose = verbose
-
-        # Populated by load_*
-        self._products = {}         # product_name -> ProductInfo
-        self._subsystem_idb = {}    # subsystem_name -> idb hw info dict
-        self._subsystem_deps = {}   # subsystem_name -> dep expression string
-        self._all_subsystems = set()
-
-    def load_dist(self, dist_path):
-        """Load products from an extracted dist directory."""
-        dist_path = Path(dist_path)
-        if not dist_path.exists():
-            raise FileNotFoundError(f"Dist directory not found: {dist_path}")
-
-        scanner = CDScanner()
-        cd = scanner.scan_directory(dist_path)
-
-        for product in cd.products:
-            self._products[product.product_name] = product
-            for sub in product.subsystem_names:
-                self._all_subsystems.add(sub)
-
-        # Parse IDB files for hardware info
-        for entry in sorted(dist_path.iterdir()):
-            if not entry.name.endswith('.idb') or not entry.is_file():
-                continue
-            try:
-                text = entry.read_text(encoding='latin-1', errors='replace')
-            except OSError:
-                continue
-            hw_info = parse_idb_hardware(text, self.target)
-            self._subsystem_idb.update(hw_info)
-
-        # Parse spec files for per-subsystem dep expressions
-        for entry in sorted(dist_path.iterdir()):
-            if not entry.is_file():
-                continue
-            if entry.suffix.lower() in CDScanner._SKIP_EXT:
-                continue
-            try:
-                data = entry.read_bytes()
-            except OSError:
-                continue
-            if len(data) < 20 or data[:5] != b'pd001':
-                continue
-            deps = extract_subsystem_deps(data)
-            self._subsystem_deps.update(deps)
-
-    def load_image(self, image_path):
-        """Load products from an EFS disk image."""
-        image_path = Path(image_path)
-        efs_scanner = EFSImageScanner()
-        er = efs_scanner._get_efs()
-
-        try:
-            f = open(image_path, 'rb')
-        except OSError as e:
-            raise FileNotFoundError(f"Cannot open image: {e}")
-
-        try:
-            result = er.find_efs_partition(f)
-            if not result:
-                raise ValueError(f"No EFS partition in {image_path.name}")
-
-            part_offset, part_size = result
-            sb = er.read_superblock(f, part_offset)
-            if not sb:
-                raise ValueError(f"Invalid EFS superblock in {image_path.name}")
-
-            root_inode = er.read_inode(
-                f, part_offset, sb, er.EFS_ROOT_INODE)
-            if not root_inode:
-                raise ValueError("Cannot read root inode")
-
-            # Find all spec and idb files
-            specs_found = []
-            efs_scanner._find_specs_recursive(
-                f, er, part_offset, sb, er.EFS_ROOT_INODE, '',
-                specs_found, max_depth=6)
-
-            # Process specs
-            for spec_name, spec_data, dir_entries, _path in specs_found:
-                product = SpecFileParser.parse_bytes(
-                    spec_data, spec_name, cd_source=image_path.name)
-                if not product:
-                    continue
-                if product.product_name in self._products:
-                    continue
-                self._products[product.product_name] = product
-
-                # Extract per-subsystem deps from spec data
-                deps = extract_subsystem_deps(spec_data)
-                self._subsystem_deps.update(deps)
-
-                # Try to load companion .idb
-                idb_name = spec_name + '.idb'
-                for idb_entry_name, idb_ino in dir_entries:
-                    if idb_entry_name == idb_name:
-                        idb_inode = er.read_inode(
-                            f, part_offset, sb, idb_ino)
-                        if idb_inode:
-                            idb_data = er.read_file_data(
-                                f, part_offset, sb, idb_inode)
-                            if idb_data:
-                                text = idb_data.decode(
-                                    'latin-1', errors='replace')
-                                # Parse subsystem names
-                                product.subsystem_names = \
-                                    efs_scanner._parse_idb_bytes(idb_data)
-                                # Parse hardware info
-                                hw_info = parse_idb_hardware(
-                                    text, self.target)
-                                self._subsystem_idb.update(hw_info)
-                        break
-
-                for sub in product.subsystem_names:
-                    self._all_subsystems.add(sub)
-        finally:
-            f.close()
-
-    def simulate(self):
-        """Run keep * + install standard simulation.
-
-        Returns SimulationResult with detected conflicts.
-        """
-        result = SimulationResult(
-            target=self.target,
-            target_name=self.target_name,
-            total_products=len(self._products),
-        )
-
-        # Build full subsystem set from IDB data and product records
-        all_subs = set(self._all_subsystems)
-        for info in self._subsystem_idb:
-            all_subs.add(info)
-        result.total_subsystems = len(all_subs)
-
-        # Select defaults: .sw subsystems, plus .sw64 if 64bit mode
-        selected = set()
-        for sub in all_subs:
-            parts = sub.split('.')
-            if len(parts) >= 2:
-                sub_type = parts[1]  # e.g., "sw", "man", "books"
-                if sub_type == 'sw':
-                    selected.add(sub)
-                elif sub_type == 'sw64' and self.target.mode == '64bit':
-                    selected.add(sub)
-                elif sub_type == 'sw32' and self.target.mode == '32bit':
-                    selected.add(sub)
-
-        result.selected_subsystems = len(selected)
-
-        # Build records and check for conflicts
-        conflicts = []
-        hw_excluded = 0
-        install_size = 0
-        records = []
-
-        for sub in sorted(selected):
-            parts = sub.split('.')
-            product = parts[0] if parts else sub
-            sub_type = parts[1] if len(parts) > 1 else ''
-
-            rec = SubsystemRecord(
-                name=sub,
-                product=product,
-                subsys_type=sub_type,
-                is_default=True,
-            )
-
-            # Fill in IDB hardware info
-            idb = self._subsystem_idb.get(sub)
-            if idb:
-                rec.total_files = idb['total_files']
-                rec.total_size = idb['total_size']
-                rec.target_files = idb['target_files']
-                rec.target_size = idb['target_size']
-                rec.fully_excluded = idb['fully_excluded']
-
-                if rec.fully_excluded:
-                    hw_excluded += 1
-                    conflicts.append(InstConflict(
-                        conflict_type='hw_excluded',
-                        subsystem=sub,
-                        detail=(f"{sub} -- {rec.total_files} files, "
-                                f"0 for {self.target.cpuboard}"),
-                        resolution=f"do not install {sub}",
-                    ))
-                else:
-                    install_size += rec.target_size
-
-            # Fill in dep expression
-            dep_expr = self._subsystem_deps.get(sub, '')
-            rec.dep_expression = dep_expr
-
-            if dep_expr and not rec.fully_excluded:
-                parser = DepExprParser(self._all_subsystems, self.target)
-                if not parser.evaluate(dep_expr):
-                    # Determine what's missing
-                    missing = self._find_missing_refs(dep_expr)
-                    hw_fail = self._find_hw_fail(dep_expr)
-
-                    if hw_fail:
-                        conflicts.append(InstConflict(
-                            conflict_type='hw_restricted',
-                            subsystem=sub,
-                            detail=f"{sub} requires {hw_fail}",
-                            resolution=f"do not install {sub}",
-                        ))
-                    elif missing:
-                        conflicts.append(InstConflict(
-                            conflict_type='missing_prereq',
-                            subsystem=sub,
-                            detail=(f"{sub} requires "
-                                    f"{', '.join(missing[:3])}"
-                                    f"{' ...' if len(missing) > 3 else ''}"),
-                            resolution=f"do not install {sub}",
-                        ))
-
-            records.append(rec)
-
-        result.hw_excluded_subsystems = hw_excluded
-        result.conflicts = conflicts
-        result.install_size = install_size
-        result.subsystem_records = records
-
-        return result
-
-    def _find_missing_refs(self, dep_expr):
-        """Extract subsystem references from a dep expr that aren't available."""
-        refs = re.findall(
-            r'[a-zA-Z_]\w*\.\w+\.\w+', dep_expr)
-        return [r for r in refs if r not in self._all_subsystems]
-
-    def _find_hw_fail(self, dep_expr):
-        """Check if a dep expression fails due to hardware restrictions."""
-        # Look for VAR=VAL or VAR!=VAL patterns
-        tests = re.findall(
-            r'[A-Z][A-Z0-9_]*[!=]+=?\w+', dep_expr)
-        for test in tests:
-            if not _eval_single_test(test, self.target):
-                return test
-        return None
 
 
 # ── Spec File Parser ─────────────────────────────────────────────
@@ -3178,65 +2819,51 @@ def cmd_simulate(args):
         print("ERROR: specify --image or --dist", file=sys.stderr)
         return 1
 
+    from pyirix.dist.parser import Corpus, HardwareConfig   # it imports this module
     try:
-        sim = InstSimulator(target_name, verbose=verbose)
+        hw = HardwareConfig.for_target(target_name)
     except ValueError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 1
 
-    # Load sources
-    for p in dist_paths:
-        path = Path(p)
-        if not path.exists():
-            print(f"ERROR: {p} does not exist", file=sys.stderr)
-            return 1
-        print(f"Loading dist: {path.name}")
-        sim.load_dist(path)
+    corpus = Corpus()
+    for kind, paths, load in (("dist", dist_paths, corpus.load_dir),
+                              ("image", image_paths, corpus.load_image)):
+        for p in paths:
+            path = Path(p)
+            print(f"Loading {kind}: {path.name}")
+            try:
+                if not path.exists():
+                    raise ValueError(f"{p} does not exist")
+                load(path)
+            except (OSError, ValueError) as e:
+                print(f"ERROR: {e}", file=sys.stderr)
+                return 1
+    if not corpus.subsystems:
+        print("ERROR: no products found", file=sys.stderr)
+        return 1
 
-    for p in image_paths:
-        path = Path(p)
-        if not path.exists():
-            print(f"ERROR: {p} does not exist", file=sys.stderr)
-            return 1
-        print(f"Loading image: {path.name}")
-        sim.load_image(path)
+    report = corpus.conflicts(hw)
+    print(f"\nTarget: {target_name} (CPUBOARD={hw.cpuboard}, "
+          f"MODE={hw.mode}, GFX={hw.gfxboard})")
+    print_simulation(corpus, report)
+    shown = report.conflicts if verbose else report.conflicts[:40]
+    for i, c in enumerate(shown, 1):
+        print(f"  {i:3d}. {c.kind.upper().replace('_', ' ')}: {c.detail}")
+        print(f"       -> do not install {c.subsystem}")
+    if len(shown) < len(report.conflicts):
+        print(f"  ... and {len(report.conflicts) - len(shown)} more (--verbose)")
+    return 1 if report.conflicts else 0
 
-    # Run simulation
-    print()
-    result = sim.simulate()
 
-    # Print results
-    t = result.target
-    print(f"Target: {target_name} (CPUBOARD={t.cpuboard}, "
-          f"MODE={t.mode}, GFX={t.gfxboard})")
-    print(f"Products: {result.total_products}, "
-          f"Subsystems: {result.total_subsystems} total, "
-          f"{result.selected_subsystems} selected, "
-          f"{result.hw_excluded_subsystems} hw-excluded")
-
-    if result.install_size:
-        size_mb = result.install_size / (1024 * 1024)
-        print(f"Install size for {t.cpuboard}: ~{size_mb:.0f} MB")
-
-    if result.conflicts:
-        print(f"\nConflicts ({len(result.conflicts)}):")
-        for i, c in enumerate(result.conflicts, 1):
-            ctype = c.conflict_type.upper().replace('_', ' ')
-            print(f"  {i:3d}. {ctype}: {c.detail}")
-            print(f"       -> {c.resolution}")
-    else:
-        print("\nNo conflicts detected.")
-
-    if verbose:
-        # Show hw-excluded subsystems detail
-        excluded = [r for r in result.subsystem_records if r.fully_excluded]
-        if excluded:
-            print(f"\nHW-excluded subsystems ({len(excluded)}):")
-            for r in excluded:
-                print(f"  {r.name:45s}  "
-                      f"{r.total_files:4d} files total, 0 for target")
-
-    return 1 if result.conflicts else 0
+def print_simulation(corpus, report):
+    """The counts of a Corpus and its conflict report."""
+    products = {sub.product for sub in corpus.subsystems.values()}
+    print(f"  Products: {len(products)}, "
+          f"Subsystems: {len(corpus.subsystems)} total, {report.selected} selected, "
+          f"{len(report.by_kind('hw_excluded'))} hw-excluded")
+    print(f"  Install size: ~{report.install_size / (1024 * 1024):.0f} MB")
+    print(f"  Predicted conflicts: {len(report.conflicts)}")
 
 
 # ── Integration hook for combine_dist.py ─────────────────────────

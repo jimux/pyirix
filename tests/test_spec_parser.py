@@ -30,7 +30,8 @@ def entries(names):
     return short(len(names)) + b''.join(entry(n) for n in names)
 
 
-def make_spec(typ, images, product='prod', attrs=('mGFXBOARD=MGRAS',), replaces=b''):
+def make_spec(typ, images, product='prod', attrs=('mGFXBOARD=MGRAS',), replaces=b'',
+              version=7, expr=''):
     """images: {image: {subsystem: [prereq group, ...]}}, replaces: one more entry"""
     out = b'pd001V630P00' + short(0x07c4) + short(1) + short(0x07c3) + b'\0\0'
     out = out[:20] + bytes([typ]) + text(product) + text('A product') + b'P5' + long(1)
@@ -39,7 +40,7 @@ def make_spec(typ, images, product='prod', attrs=('mGFXBOARD=MGRAS',), replaces=
         out += short(0) + short(0)
     out += short(len(images))
     for image, subs in images.items():
-        out += short(0x5800) + text(image) + text('An image') + short(2) + short(9999) + long(7)
+        out += short(0x5800) + text(image) + text('An image') + short(2) + short(9999) + long(version)
         if typ > 7:
             out += long(0) + short(len(attrs)) + b''.join(map(text, attrs)) + short(len(subs))
         elif typ > 5:
@@ -47,7 +48,7 @@ def make_spec(typ, images, product='prod', attrs=('mGFXBOARD=MGRAS',), replaces=
         else:
             out += long(0) + long(0) + long(len(subs))
         for name, groups in subs.items():
-            out += short(0x0852) + text(name) + text('A subsystem') + text('') + long(0)
+            out += short(0x0852) + text(name) + text('A subsystem') + text(expr) + long(0)
             out += short(1 + bool(replaces)) + entry('maint*.prod_sw.' + name) + replaces
             out += short(len(groups)) + b''.join(map(entries, groups)) + short(0)
             if typ > 5:
