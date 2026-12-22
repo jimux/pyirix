@@ -10,6 +10,7 @@ import struct
 
 from pyirix.xfs.constants import XFSError
 from pyirix.xfs.ondisk import fsblock_to_offset
+from pyirix.xfs.superblock import zero_log
 
 RECORD_MAGIC = b'\xfe\xed\xba\xbe'
 UNMOUNT_FLAG = 0x20                 # operation flag of the unmount record
@@ -90,14 +91,35 @@ def _operations(log, at):
     return out if pos <= length else None
 
 
+def _pending(f, part_offset, sb):
+    """Say what is waiting in the log, or None when a write may clear it."""
+    if sb.get('_log_zeroed'):
+        return None
+    state, count = log_state(f, part_offset, sb)
+    if state != 'pending':
+        return None
+    return f"{count} transactions" if count else "changes that cannot be read"
+
+
 def require_empty_log(f, part_offset, sb):
     """Raise XFSLogNotEmptyError when a write would throw away changes."""
-    if sb.get('_log_zeroed'):
-        return
-    state, count = log_state(f, part_offset, sb)
-    if state == 'pending':
+    waiting = _pending(f, part_offset, sb)
+    if waiting:
         raise XFSLogNotEmptyError(
-            f"the log holds {count or 'unreadable'} transactions IRIX has not "
-            f"written back yet, and a write would throw them away. Start IRIX "
-            f"on this disk and shut it down, or call "
-            f"pyirix.xfs.clean_log(f, part_offset, dry_run=False) to give them up")
+            f"the XFS log holds {waiting} IRIX has not written back, and this "
+            f"write would lose them: boot IRIX on this disk once and shut it "
+            f"down, or, on a disposable overlay only, discard them with "
+            f"pyirix.xfs.discard_pending_log(f, part_offset, sb)")
+
+
+def discard_pending_log(f, part_offset, sb):
+    """The switch for disposable overlays: give up the changes in the log.
+
+    Returns a line saying what was discarded, for the caller to log, or None
+    when nothing was waiting (the image is then not touched).
+    """
+    waiting = _pending(f, part_offset, sb)
+    if not waiting:
+        return None
+    zero_log(f, part_offset, sb)
+    return f"discarded {waiting} waiting in the XFS log"
