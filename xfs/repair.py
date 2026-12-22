@@ -44,7 +44,12 @@ class CheckReport:
 
     @property
     def ok(self):
-        return not any(f.level == 'FAIL' for f in self.findings)
+        return self.judged and not any(f.level == 'FAIL' for f in self.findings)
+
+    @property
+    def judged(self):
+        """False if the log holds changes: neither good nor bad can be said."""
+        return not any(f.code == 'log_pending' for f in self.findings)
 
     @property
     def repairable(self):
@@ -121,7 +126,9 @@ def check_xfs(f, part_offset):
     state, count = log_state(f, part_offset, sb)
     if state == 'pending':
         r.add('WARN', 'log_pending',
-              f"the log holds {count} transactions; other findings may come from that")
+              f"NOT JUDGED: the log holds {count or 'unreadable'} transactions that IRIX "
+              f"writes back at the next mount; check again after a clean shutdown")
+    before_trees = len(r.findings)
     _check_ag_trees(f, part_offset, sb, r, {agno for agno, _what in bad_ag})
 
     # Root inode
@@ -146,6 +153,12 @@ def check_xfs(f, part_offset):
 
     _check_directory_tree(f, part_offset, sb, r)
 
+    if state == 'pending':
+        # Both a fault and its absence can change with the replay.
+        for found in r.findings[before_trees:]:
+            if found.level in ('PASS', 'FAIL'):
+                found.level = 'WARN'
+                found.msg = "not judged, seen before the replay: " + found.msg
     return r
 
 
