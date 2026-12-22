@@ -3,9 +3,12 @@
 PROM loading with caching, platform detection, and metadata extraction.
 """
 
+import filecmp
 import gzip
 import hashlib
+import os
 import struct
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -222,13 +225,31 @@ def get_prom_path(filename: str) -> Optional[Path]:
     file name found anywhere under PROM_library. Resolution is against the
     WORKSPACE root, not the repo root — the fix for names that used to resolve
     to nothing when the code lives in a sub-repo.
+
+    A bare file name means the library's PROM. A file of that name lying loose
+    in the workspace root counts only if the library has none; if it is passed
+    over and differs, that is said on stderr. ('./name' names the loose one.)
     """
     fp = Path(filename)
     if fp.is_absolute():
         return fp if fp.exists() else None
-    for cand in (PROM_DIR / filename, PROM_LIBRARY_DIR / filename):
-        if cand.exists():
-            return cand
+    loose = PROM_DIR / filename
+    if os.path.basename(filename) != str(filename):
+        return loose if loose.exists() else _find_in_library(filename)
+    found = _find_in_library(filename)
+    if found is None:
+        return loose if loose.exists() else None
+    if loose.is_file() and not loose.samefile(found) \
+            and not filecmp.cmp(loose, found, shallow=False):
+        print(f"{filename}: using {found}, not the different file {loose}",
+              file=sys.stderr)
+    return found
+
+
+def _find_in_library(filename: str) -> Optional[Path]:
+    fp = Path(filename)
+    if (PROM_LIBRARY_DIR / filename).exists():
+        return PROM_LIBRARY_DIR / filename
     # Library layout: PROM_library/bins/cpu/<platform>/<file>. Try the path
     # relative to bins/, and the platform dirs by name, before the generic
     # recursive fallback (so a platform-prefixed name is unambiguous and fast).
