@@ -967,7 +967,8 @@ class EFSImageBuilder:
 
             # Compute free blocks/inodes
             total_inodes = self.ncg * self.cgisize * EFS_INOPBB
-            free_inodes = total_inodes - len(inode_table)
+            # inodes 0 and 1 are never used and IRIX does not count them as free
+            free_inodes = total_inodes - len(inode_table) - 2
 
             # Build bitmap: EFS bitmap has 1=free, 0=allocated
             # Start with all free, then mark allocated blocks
