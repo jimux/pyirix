@@ -253,12 +253,15 @@ class NbdFile:
         return False
 
 
-def _handshake(path: str, readonly: bool = False, timeout: float = 10.0) -> NbdFile:
-    """Connect to a qemu-nbd unix socket and negotiate an export."""
+def _handshake(path: str, readonly: bool = False, timeout: float = 10.0,
+               proc=None) -> NbdFile:
+    """Connect to a qemu-nbd unix socket and negotiate an export.  *proc* is the server: when it has ended, nobody will answer."""
     deadline = time.time() + timeout
     sock = None
     last = None
     while time.time() < deadline:
+        if proc is not None and proc.poll() is not None:
+            break
         if os.path.exists(path):
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
@@ -354,7 +357,7 @@ class QemuNbd:
         self._proc = subprocess.Popen(
             args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
-            f = _handshake(self._sockfile, readonly=self.readonly)
+            f = _handshake(self._sockfile, readonly=self.readonly, proc=self._proc)
         except BaseException as exc:
             self._cleanup()
             if self._last_stderr:
