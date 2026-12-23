@@ -15,6 +15,8 @@ disassembly; the loader refuses instead (see
 ``prom_loader.extract_prom_code``).
 """
 
+import functools
+import operator
 import struct
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
@@ -401,6 +403,9 @@ def iris_lane_image(banks) -> Optional[bytes]:
     return image if detect_prom_format(image) == FORMAT_MIPS_VECTOR else None
 
 
+_PRINTABLE = bytes([*range(9, 14), *range(32, 127)])
+
+
 def is_text_image(data: bytes) -> bool:
     """True if *data* is essentially printable ASCII (a text/data file).
 
@@ -410,7 +415,7 @@ def is_text_image(data: bytes) -> bool:
     """
     if len(data) < 16:
         return False
-    printable = sum(1 for b in data if 9 <= b <= 13 or 32 <= b <= 126)
+    printable = len(data) - len(data.translate(None, _PRINTABLE))
     return printable / len(data) >= 0.90
 
 
@@ -857,13 +862,9 @@ def _never_set_bits(data: bytes, record: int, min_records: int) -> Optional[List
     n = len(data)
     if record <= 0 or n % record or n < record * min_records:
         return None
-    count = [0] * (record * 8)
-    for i in range(n // record):
-        value = int.from_bytes(data[i * record:(i + 1) * record], 'big')
-        for bit in range(record * 8):
-            if value >> (record * 8 - 1 - bit) & 1:
-                count[bit] += 1
-    return [b for b in range(record * 8) if count[b] == 0]
+    ever = [functools.reduce(operator.or_, set(data[at::record]))
+            for at in range(record)]
+    return [b for b in range(record * 8) if not ever[b // 8] & 0x80 >> b % 8]
 
 
 #: GE11/MGRAS microcode instruction format: 96-bit instructions, 10 reserved bits.
