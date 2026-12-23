@@ -58,6 +58,12 @@ class LuiTracker:
         return (self.value << 16) + self.low
 
 
+# Platforms whose code is followed in 64 bits. The Octane (ip30) needs it too;
+# its listings are left as they are for now.
+_PLATFORMS_64 = EVEREST_PLATFORMS + ("ip27", "ip35")
+
+_SPACES = {0x90: "HSPEC", 0x92: "IO", 0x94: "MSPEC", 0x96: "UNCAC"}    # SN0, SN1
+
 _MASK64 = 0xffffffffffffffff
 
 _CONSTANT_STEPS = {
@@ -106,7 +112,7 @@ class MipsDisassembler:
         # Platform id (e.g. "ip35") selects the platform-specific hardware
         # annotation map; None keeps the shared/legacy map (unchanged).
         self.platform = platform
-        # Everest: the 64-bit value of each register, where it is known
+        # The 64-bit value of each register, where it is known (_annotate_64)
         self.values: Dict[str, int] = {}
 
     def disassemble(
@@ -201,12 +207,12 @@ class MipsDisassembler:
 
         return lines
 
-    def _annotate_everest(self, insn) -> str:
+    def _annotate_64(self, insn) -> str:
         """Follow the constants that code builds in registers, in 64 bits.
 
-        IP21 and IP25 build 0x9000000418000408 with lui, ori (or daddiu) and
-        dsll; the tracker used for the other platforms has no bits 32 to 47
-        and does not see the last ori.
+        IP21 builds 0x9000000418000408 with lui, ori, dsll, ori, dsll, ori,
+        others with daddiu or dsll32; the tracker used for the other platforms
+        has no bits 32 to 47 and does not see the last step.
         """
         mnemonic = insn.mnemonic
         ops = [op.strip() for op in insn.op_str.split(",")]
@@ -216,9 +222,8 @@ class MipsDisassembler:
         if memory:
             base = self.values.get(memory[2])
             if base is not None:
-                addr = _short(base + int(memory[1] or "0", 0))
-                name = format_annotation(addr, self.platform)
-                annotation = f"; 0x{addr:08x} {name}".rstrip()
+                annotation = "; " + " ".join(
+                    self._address_and_name(base + int(memory[1] or "0", 0))).rstrip()
 
         value = None
         if mnemonic == "lui":
@@ -230,9 +235,9 @@ class MipsDisassembler:
             source = self._value(ops[1])
             if source is not None:
                 value = _CONSTANT_STEPS[mnemonic](source, int(ops[2], 0))
-                name = format_annotation(_short(value), self.platform)
+                address, name = self._address_and_name(value)
                 if name:
-                    annotation = f"; = 0x{_short(value):08x} {name}"
+                    annotation = f"; = {address} {name}"
 
         if value is not None:
             self.values[ops[0]] = value & _MASK64
@@ -243,6 +248,15 @@ class MipsDisassembler:
             self.values.pop(ops[0], None)
         return annotation
 
+    def _address_and_name(self, addr: int) -> Tuple[str, str]:
+        addr = _short(addr)
+        name = format_annotation(addr, self.platform)
+        space = _SPACES.get(addr >> 56)
+        if self.platform in EVEREST_PLATFORMS or space is None:
+            return f"0x{addr:08x}", name
+        phys = addr & 0x00ffffffffffffff
+        return f"{space} 0x{phys:x}", name or format_annotation(phys, self.platform)
+
     def _value(self, register: str) -> Optional[int]:
         return 0 if register == "$zero" else self.values.get(register)
 
@@ -251,8 +265,8 @@ class MipsDisassembler:
         mnemonic = insn.mnemonic
         op_str = insn.op_str
 
-        if self.platform in EVEREST_PLATFORMS and mnemonic != "jal":
-            return self._annotate_everest(insn)
+        if self.platform in _PLATFORMS_64 and mnemonic != "jal":
+            return self._annotate_64(insn)
 
         # Track LUI for address reconstruction
         if mnemonic == "lui":
