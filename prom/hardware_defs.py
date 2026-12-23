@@ -467,6 +467,200 @@ IP27_HUB_REGISTERS = [
 ]
 
 
+# ---------------------------------------------------------------------------
+# Everest (Challenge, Onyx): IP19, IP21, IP25 and their IO4 board.
+# Names from sys/EVEREST of IRIX 6.5.7m. "everest" is the platform of an IO4
+# image, which holds code for all three CPU boards.
+# (address, name, line in IP19.h, IP21.h, IP25.h, comment there)
+# ---------------------------------------------------------------------------
+EVEREST_BOARDS = ("ip19", "ip21", "ip25")
+EVEREST_PLATFORMS = EVEREST_BOARDS + ("everest",)
+
+EVEREST_CC_CELLS = (
+    (0x18000008, "EV_SPNUM", 36, 67, 44, "Slot/Processor info"),
+    (0x18000010, "EV_KZRESET", 37, 68, 45, "Reset the system"),
+    (0x18000018, "BB_STARTUP_CTRL", None, 44, None, "Gcache startup control"),
+    (0x18000100, "EV_SENDINT", 38, 69, 46, "Send interrupt"),
+    (0x18000200, "EV_SYSCONFIG", 39, 70, 47, "System configuration"),
+    (0x18000300, "EV_WGDST", 40, 71, None, "Write Gatherer dest"),
+    (0x18000300, "EV_GRDST", None, None, 48, "Graphics write dest"),
+    (0x18000308, "EV_WGCNTRL", 41, None, None, "Write Gather ctrl"),
+    (0x18000308, "EV_GRCNTL", None, None, 49, "Graphics write ctl"),
+    (0x18000310, "EV_WGA", None, 72, None, "Write Gatherer A flush"),
+    (0x18000320, "EV_WGB", None, 73, None, "Write Gatherer B flush"),
+    (0x18000340, "EV_WGCLEAR", 42, None, None, "Write Gather clear"),
+    (0x18000400, "EV_UART_CMD", 44, 75, 51, "UART command reg"),
+    (0x18000408, "EV_UART_DATA", 45, 76, 52, "UART data reg"),
+    (0x18000500, "EV_SCRATCH", None, None, 53, "Everest scratch reg"),
+    (0x18000800, "EV_IP0", 46, 77, 54, "Interrupts 63 - 0"),
+    (0x18000808, "EV_IP1", 47, 78, 55, "Interrupts 127-64"),
+    (0x18000820, "EV_HPIL", 48, 79, 56, "Highest pending int"),
+    (0x18000828, "EV_CEL", 49, 80, 57, "Current exec level"),
+    (0x18000830, "EV_CIPL0", 50, 81, 58, "Clear pri 0 ints"),
+    (0x18000838, "EV_IGRMASK", 52, 83, 59, "Interrupt Group mask"),
+    (0x18000840, "EV_ILE", 53, 84, 60, "Interrupt Lvl Enable"),
+    (0x18000850, "EV_CIPL124", 51, 82, 61, "Clear pri 1,2,4 ints"),
+    (0x18000900, "EV_ERTOIP", 54, 85, 62, "Error/Timeout Int"),
+    (0x18000908, "EV_CERTOIP", 55, 86, 63, "Clear ERTOIP"),
+    (0x18000910, "EV_ECCSB_DIS", 56, None, None, "ECC Sngl-bit err disable"),
+    (0x18000910, "EV_DIAGREG", None, 87, None, "Diagnostic register"),
+    (0x18000910, "EV_ECCSB", None, None, 64, "SB error register"),
+    (0x18000918, "EV_ERADDR", None, None, 65, "Error Address"),
+    (0x18000920, "EV_ERTAG", None, None, 66, "Error on tag RAM"),
+    (0x18000928, "EV_ERSYSBUS_LO", None, None, 67, "T5 sysbus error"),
+    (0x18000930, "EV_ERSYSBUS_HI", None, None, 68, ""),
+    (0x18000938, "EV_DEBUG0", None, None, 70, "Debug register 0"),
+    (0x18000940, "EV_DEBUG1", None, None, 71, "Debug register 0"),
+    (0x18000948, "EV_DEBUG2", None, None, 72, "Debug register 0"),
+    (0x18000a00, "EV_RO_COMPARE", 57, 88, 73, "Read only RTC comp"),
+    (0x18020000, "EV_RTC", 59, 90, 78, "Real-time clock"),
+    (0x18080000, "BB_BUSTAG_ADDR", None, 45, None, "bus tag address"),
+    (0x180c0000, "BB_BUSTAG_ST", None, 46, None, "bus tag state"),
+    (0x18100000, "BB_PTAG_E_ADDR", None, 47, None, "proc tag even address"),
+    (0x18140000, "BB_PTAG_E_ST", None, 48, None, "proc tag even state"),
+    (0x18180000, "BB_PTAG_O_ADDR", None, 49, None, "proc tag odd address"),
+    (0x181c0000, "EV_BUSTAG_BASE", 60, None, None, "bus tag base"),
+    (0x181c0000, "BB_PTAG_O_ST", None, 50, None, "proc tag odd state"),
+    (0x181c0000, "EV_BTRAM_BASE", None, None, 74, "Bus tag ram base"),
+    (0x18300000, "EV_WGINPUT_BASE", 61, None, None, "write gather input"),
+    (0x18300000, "EV_WGCOUNT", 62, None, None, "write gather count"),
+    (0x18300000, "EV_WGSTATUS", None, 155, None, "write gather stat"),
+    (0x18400000, "BB_SET_ALLOW", None, 51, None, "Gcache set allow"),
+    (0x19000000, "EV_EAROM_BASE", 63, None, None, "config EAROM"),
+    (0x19000000, "EV_BE_LOC", 104, None, None, "Endian Byte"),
+    (0x19000000, "EV_D_ERROR", None, 113, None, "D chip error bits"),
+    (0x19000000, "EV_IP21_REV", None, 114, None, "Board revision number"),
+    (0x19000100, "EV_EBUSRATE0_LOC", 80, None, None, "EBUS freq (Hz) LSB"),
+    (0x19000108, "EV_EBUSRATE1_LOC", 81, None, None, "EBUS freq byte 1"),
+    (0x19000110, "EV_EBUSRATE2_LOC", 82, None, None, "EBUS freq byte 2"),
+    (0x19000118, "EV_EBUSRATE3_LOC", 83, None, None, "EBUS freq MSB"),
+    (0x19000120, "EV_PGBRDEN_LOC", 84, None, None, "Piggyback Rd Enbl"),
+    (0x19000128, "EV_CACHE_SZ_LOC", 85, None, None, "Size of s'ary cache"),
+    (0x19000130, "EV_IW_TRIG_LOC", 86, None, None, "IW_TRIG value"),
+    (0x19000138, "EV_RR_TRIG_LOC", 87, None, None, "RR_TRIG value"),
+    (0x19000140, "EV_EPROCRATE0_LOC", 88, None, None, "CPU freq (Hz) LSB"),
+    (0x19000148, "EV_EPROCRATE1_LOC", 89, None, None, "CPU freq byte 1"),
+    (0x19000150, "EV_EPROCRATE2_LOC", 90, None, None, "CPU freq byte 2"),
+    (0x19000158, "EV_EPROCRATE3_LOC", 91, None, None, "CPU freq MSB"),
+    (0x19000160, "EV_RTCFREQ0_LOC", 92, None, None, "RTC freq (Hz) LSB"),
+    (0x19000168, "EV_RTCFREQ1_LOC", 93, None, None, "RTC freq byte 2"),
+    (0x19000170, "EV_RTCFREQ2_LOC", 94, None, None, "RTC freq byte 3"),
+    (0x19000178, "EV_RTCFREQ3_LOC", 95, None, None, "RTC freq MSB"),
+    (0x19000180, "EV_WCOUNT0_LOC", 96, None, None, "EAROM Write cnt LSB"),
+    (0x19000188, "EV_WCOUNT1_LOC", 97, None, None, "EAROM Write cnt MSB"),
+    (0x19000190, "EV_ECCENB_LOC", 98, None, None, "CC chip ECC enab"),
+    (0x19000200, "EV_CKSUM0_LOC", 99, None, None, "EAROM cksum LSB"),
+    (0x19000208, "EV_CKSUM1_LOC", 100, None, None, "EAROM cksum MSB"),
+    (0x19000210, "EV_NCKSUM0_LOC", 101, None, None, "EAROM ~cksum LSB"),
+    (0x19000218, "EV_NCKSUM1_LOC", 102, None, None, "EAROM ~cksum MSB"),
+    (0x19002000, "EV_VOLTAGE_CTRL", None, 91, None, "Voltage margin ctrl - av."),
+    (0x19004000, "EV_LED_BASE", 64, 94, 79, "LED display base"),
+    (0x1a000100, "EV_SYNC_SIGNAL", 65, 157, 80, "CC sync signal"),
+)
+
+
+def _everest_cc_registers(platform: str) -> List[RegisterDef]:
+    """The CC registers of one board; for "everest" the names of all three"""
+    boards = EVEREST_BOARDS if platform == "everest" else (platform,)
+    cells: Dict[int, List[Tuple[str, str]]] = {}
+    for address, name, *lines, comment in EVEREST_CC_CELLS:
+        where = [f"{board.upper()}.h:{line}"
+                 for board, line in zip(EVEREST_BOARDS, lines)
+                 if line and board in boards]
+        if where:
+            cells.setdefault(address, []).append(
+                (name, f"{', '.join(where)} {comment}".rstrip()))
+    return [RegisterDef("/".join(name for name, _ in found), address - 0x18000000,
+                        8, "RW", "; ".join(text for _, text in found))
+            for address, found in cells.items()]
+
+
+# io4.h:246-272, by register number
+IO4_CONFIG_REGISTERS = (
+    "LW", "SW/REVTYPE", "ADAP", "INTRVECTOR", "GFXCOMMAND", "IODEV0", "IODEV1",
+    "IBUSERROR", "IBUSERRORCLR", "EBUSERROR", "EBUSERRORCLR", "EBUSERROR1",
+    "EBUSERROR2", "RESET", "ENDIAN", "ETIMEOUT", "RTIMEOUT", "INTRMASK",
+    "CACHETAG0L", "CACHETAG0U", "CACHETAG1L", "CACHETAG1U", "CACHETAG2L",
+    "CACHETAG2U", "CACHETAG3L", "CACHETAG3U",
+)
+
+
+def _everest_config_registers() -> List[RegisterDef]:
+    """everest.h:269: 16 slots of 0x100 registers. What a register does
+    depends on the board in the slot; the names are those of an IO4."""
+    registers = []
+    for slot in range(16):
+        for reg in range(0x100):
+            text = "EV_CONFIGADDR, everest.h:269"
+            if reg < len(IO4_CONFIG_REGISTERS):
+                text += f"; on an IO4 board IO4_CONF_{IO4_CONFIG_REGISTERS[reg]}"
+            registers.append(RegisterDef(f"EV_CONFIG slot {slot} reg 0x{reg:02x}",
+                                         slot * 0x800 + reg * 8, 8, "RW", text))
+    return registers
+
+
+EVEREST_EPC_REGISTERS = [
+    RegisterDef("EPC_PROM", 0x0000, 0x2000, "RW", "epc.h:55 pdev 0,1 Boot Prom"),
+    RegisterDef("EPC_ENETPROM", 0x2000, 0x1000, "RW", "epc.h:56 pdev 2 Ethernet ID PROM"),
+    RegisterDef("EPC_NVRTC", 0x3000, 0x1000, "RW", "epc.h:57 pdev 3 Clock/Timer/NVRAM"),
+    RegisterDef("EPC_DUART0", 0x4000, 0x1000, "RW", "epc.h:58 pdev 4 console kbd, mouse"),
+    RegisterDef("EPC_DUART1", 0x5000, 0x1000, "RW", "epc.h:59 pdev 5 2 rs232"),
+    RegisterDef("EPC_DUART2", 0x6000, 0x1000, "RW", "epc.h:60 pdev 6 1 rs232 + 1 rs422"),
+    RegisterDef("EPC_PPORT", 0x7000, 0x1000, "RW", "epc.h:61 pdev 7 Parallel Port Control Reg"),
+    RegisterDef("EPC_LXT_STAT/EPC_LATE_COL", 0x8000, 0x8, "RW", "epc.h:187 some LXT901 pins + SQE ctrl (r/w); epc.h:194 late collisions -- 8 bits (r)"),
+    RegisterDef("EPC_TOT_COL", 0x8008, 0x8, "RW", "epc.h:190 total collisions -- 16 bits (r)"),
+    RegisterDef("EPC_LXT_LOOP/EPC_EARLY_COL", 0x8010, 0x8, "RW", "epc.h:188 loopback enable -- 1 bit (w); epc.h:192 early collisions -- 16 bits (r)"),
+    RegisterDef("EPC_EDLC_SELF", 0x8018, 0x8, "RW", "epc.h:189 EDLC self rcv enable -- 1 bit (w)"),
+    RegisterDef("EPC_EXTINT/EPC_PPSTAT", 0x9000, 0x1000, "RW", "epc.h:62 pdev 9 External Interrupt Ctrl Reg; epc.h:63 pdev 9 Parallel Port Status Reg"),
+    RegisterDef("EPC_ISTAT", 0xa100, 0x8, "RW", "epc.h:88 Interrupt status/mask register"),
+    RegisterDef("EPC_IMSET", 0xa108, 0x8, "RW", "epc.h:89 Interrupt mask set register"),
+    RegisterDef("EPC_IMRST", 0xa110, 0x8, "RW", "epc.h:90 Interrupt mask reset register"),
+    RegisterDef("EPC_IIDDUART0", 0xa118, 0x8, "RW", "epc.h:102 DUART0 interrupt no. and dest."),
+    RegisterDef("EPC_IIDDUART1", 0xa120, 0x8, "RW", "epc.h:103 DUART1 interrupt no. and dest."),
+    RegisterDef("EPC_IIDENET", 0xa128, 0x8, "RW", "epc.h:104 EPC/EDLC Interrupt no. and dest."),
+    RegisterDef("EPC_IIDPROFTIM", 0xa130, 0x8, "RW", "epc.h:105 PROFTIM interrupt no. and dest."),
+    RegisterDef("EPC_IIDSPARE/EPC_IIDINTR4", 0xa138, 0x8, "RW", "epc.h:110 SPARE interrupt no. and dest.; epc.h:112 external interrupts no. and dest."),
+    RegisterDef("EPC_IIDPPORT", 0xa140, 0x8, "RW", "epc.h:111 par port interrupt no. and dest."),
+    RegisterDef("EPC_IIDERROR", 0xa150, 0x8, "RW", "epc.h:113 ERROR intr. no. and dest."),
+    RegisterDef("EPC_EADDR0", 0xa200, 0x8, "RW", "epc.h:120 Ethernet address byte 0"),
+    RegisterDef("EPC_EADDR1", 0xa208, 0x8, "RW", "epc.h:121 Ethernet address byte 1"),
+    RegisterDef("EPC_EADDR2", 0xa210, 0x8, "RW", "epc.h:122 Ethernet address byte 2"),
+    RegisterDef("EPC_EADDR3", 0xa218, 0x8, "RW", "epc.h:123 Ethernet address byte 3"),
+    RegisterDef("EPC_EADDR4", 0xa220, 0x8, "RW", "epc.h:124 Ethernet address byte 4"),
+    RegisterDef("EPC_EADDR5", 0xa228, 0x8, "RW", "epc.h:125 Ethernet address byte 5"),
+    RegisterDef("EPC_TCMD", 0xa230, 0x8, "RW", "epc.h:126 Transmit command register"),
+    RegisterDef("EPC_RCMD", 0xa238, 0x8, "RW", "epc.h:127 Receive command register"),
+    RegisterDef("EPC_TBASELO", 0xa250, 0x8, "RW", "epc.h:129 Low bits of xmit buff base"),
+    RegisterDef("EPC_TBASEHI", 0xa258, 0x8, "RW", "epc.h:130 High bits of xmit buff base"),
+    RegisterDef("EPC_TLIMIT", 0xa260, 0x8, "RW", "epc.h:131 Xmit Buffer limit"),
+    RegisterDef("EPC_TINDEX", 0xa268, 0x8, "RW", "epc.h:132 Xmit Buffer index"),
+    RegisterDef("EPC_TTOP", 0xa270, 0x8, "RW", "epc.h:133 Xmit Buffer top"),
+    RegisterDef("EPC_TBPTR", 0xa278, 0x8, "RW", "epc.h:134 Xmit Buffer byte pointer"),
+    RegisterDef("EPC_TSTAT", 0xa280, 0x8, "RW", "epc.h:135 Transmit status"),
+    RegisterDef("EPC_TITIMER", 0xa288, 0x8, "RW", "epc.h:136 Transmit interrupt timer"),
+    RegisterDef("EPC_RBASELO", 0xa2a0, 0x8, "RW", "epc.h:138 Rcv Buffer base addr"),
+    RegisterDef("EPC_RBASEHI", 0xa2a8, 0x8, "RW", "epc.h:139 High bits of rcv buffer base addr"),
+    RegisterDef("EPC_RLIMIT", 0xa2b0, 0x8, "RW", "epc.h:140 Rcv Buffer limit"),
+    RegisterDef("EPC_RINDEX", 0xa2b8, 0x8, "RW", "epc.h:141 Rcv Buffer index"),
+    RegisterDef("EPC_RTOP", 0xa2c0, 0x8, "RW", "epc.h:142 Rcv Buffer top"),
+    RegisterDef("EPC_RBPTR", 0xa2c8, 0x8, "RW", "epc.h:143 Rcv Buffer byte pointer"),
+    RegisterDef("EPC_RSTAT", 0xa2d0, 0x8, "RW", "epc.h:144 Rcv status"),
+    RegisterDef("EPC_RITIMER", 0xa2d8, 0x8, "RW", "epc.h:145 Rcv interrupt timer"),
+    RegisterDef("EPC_PPBASELO", 0xa300, 0x8, "RW", "epc.h:208 Lo bits of Parallel Port Base Addr"),
+    RegisterDef("EPC_PPBASEHI", 0xa308, 0x8, "RW", "epc.h:209 Hi bits of Parallel Port Base Addr"),
+    RegisterDef("EPC_PPLEN", 0xa310, 0x8, "RW", "epc.h:210 PPort xmit/recv DMA byte length"),
+    RegisterDef("EPC_PPCOUNT", 0xa318, 0x8, "RW", "epc.h:211 PPort xmit/recv DMA byte count"),
+    RegisterDef("EPC_PPCTRL", 0xa320, 0x8, "RW", "epc.h:212 PPort control register"),
+    RegisterDef("EPC_PRST", 0xa400, 0x8, "RW", "epc.h:259 P dev reset status"),
+    RegisterDef("EPC_PRSTSET", 0xa408, 0x8, "RW", "epc.h:260 P dev reset set"),
+    RegisterDef("EPC_PRSTCLR", 0xa410, 0x8, "RW", "epc.h:261 P dev reset clear"),
+    RegisterDef("EPC_IERR", 0xa418, 0x8, "RW", "epc.h:262 IBUS error register"),
+    RegisterDef("EPC_IERRC", 0xa420, 0x8, "RW", "epc.h:263 IBUS error clear"),
+    RegisterDef("EPC_EINFO1", 0xa428, 0x8, "RW", "epc.h:264 Additional error information"),
+    RegisterDef("EPC_EINFO2", 0xa430, 0x8, "RW", "epc.h:265 Second additional error info reg"),
+]
+
+
 DEVICES = {
     "HUB_IP27": DeviceDef(
         name="Hub register widget (IP27)",
@@ -544,29 +738,113 @@ DEVICES = {
         registers=REX3_REGISTERS,
         description="Newport Raster Engine (GIO64 Graphics)"
     ),
+    # Everest devices, at the physical address IP25 has them
+    "EVEREST_CC": DeviceDef(
+        name="Everest CC",
+        base_address=0x18000000,
+        size=0x2001000,
+        registers=_everest_cc_registers("everest"),
+        description="Registers of the CPU board (Challenge/Onyx IP19, IP21, IP25)",
+        platform="everest",
+    ),
+    "EVEREST_CONFIG": DeviceDef(
+        name="Everest config",
+        base_address=0x18008000,
+        size=0x8000,
+        registers=_everest_config_registers(),
+        description="Configuration registers of the boards in the 16 slots",
+        platform="everest",
+    ),
+    "EVEREST_EPC": DeviceDef(
+        name="EPC",
+        base_address=0x400090000,   # SWIN_BASE(EPC_REGION, 1), io4.h:166
+        size=0x10000,
+        registers=EVEREST_EPC_REGISTERS,
+        description="IO4 peripheral controller, small window of adapter 1",
+        platform="everest",
+    ),
+    "EVEREST_MAPRAM": DeviceDef(
+        name="IO4 map RAM",
+        base_address=0x440000000,   # large window of adapter 0, io4.h:213
+        size=0x10000,
+        registers=[RegisterDef("IO4_MAPRAM", 0, 0x10000, "RW",
+                               "io4.h:234 address mapping RAM")],
+        description="IO4 address mapping RAM",
+        platform="everest",
+    ),
+    "EVEREST_FLASH": DeviceDef(
+        name="IO4 flash PROM",
+        base_address=0x448000000,   # large window of adapter 1
+        size=0x200000,
+        registers=[
+            RegisterDef("EPC_LWIN_LOPROM", 0x000000, 0x100000, "RW", "epc.h:81"),
+            RegisterDef("EPC_LWIN_HIPROM", 0x100000, 0x100000, "RW", "epc.h:82"),
+        ],
+        description="IO4 flash PROMs, large window of adapter 1",
+        platform="everest",
+    ),
     # IP30 Octane devices
     "HEART": DeviceDef(
         name="Heart",
         base_address=0x0ff00000,
         size=0x100000,
         registers=HEART_REGISTERS,
-        description="Heart System Controller (Octane IP30)"
+        description="Heart System Controller (Octane IP30)",
+        platform="ip30",
     ),
     "XBOW": DeviceDef(
         name="Xbow",
         base_address=0x10000000,
         size=0x40000,
         registers=XBOW_REGISTERS,
-        description="Crossbar Switch (Octane IP30)"
+        description="Crossbar Switch (Octane IP30)",
+        platform="ip30",
     ),
     "BRIDGE": DeviceDef(
         name="Bridge",
         base_address=0x0f000000,  # Typical widget space
         size=0x40000,
         registers=BRIDGE_REGISTERS,
-        description="PCI-XIO Bridge (Octane IP30)"
+        description="PCI-XIO Bridge (Octane IP30)",
+        platform="ip30",
     ),
 }
+
+
+_EVEREST_BOARD_CC = {board: _everest_cc_registers(board) for board in EVEREST_BOARDS}
+
+
+def everest_physical(addr: int, platform: str) -> int:
+    """The address as IP25 has it, from any form the three boards use"""
+    addr &= 0xffffffffffffffff
+    if addr >> 32 in (0, 0xffffffff):
+        addr &= 0xffffffff
+        if addr >> 29 == 5:             # KSEG1
+            addr &= 0x1fffffff
+    elif addr >> 62 == 2:               # XKPHYS
+        addr &= 0xffffffffff
+    if platform != "ip25" and 0x418000000 <= addr < 0x41c000000:
+        addr -= 0x400000000             # CC_ADDR, IP21.h:39
+    if platform in ("ip19", "everest") and 0x10000000 <= addr < 0x18000000:
+        addr += 0x3f0000000             # SWINDOW_BASE of IP19, io4.h:154
+    return addr
+
+
+def _annotate_everest(addr: int, platform: str) -> Optional[Tuple[str, str, str]]:
+    addr = everest_physical(addr, platform)
+    devices = [device for device in DEVICES.values()
+               if device.platform == "everest"
+               and 0 <= addr - device.base_address < device.size]
+    if not devices:
+        return None
+    device = min(devices, key=lambda d: d.size)
+    registers = device.registers
+    if device is DEVICES.get("EVEREST_CC"):
+        registers = _EVEREST_BOARD_CC.get(platform, registers)
+    for reg in registers:
+        if 0 <= addr - device.base_address - reg.offset < reg.size:
+            return (device.name, reg.name, reg.description)
+    return None
 
 
 def annotate_address(
@@ -578,15 +856,24 @@ def annotate_address(
     ``platform`` selects platform-specific blocks: a device tagged for a
     specific platform is only considered when that platform is requested, so an
     IP35 PROM is annotated with the IP35 map rather than the IP22/IP24 default.
+    The Octane's names are given for "ip30", and without a platform: callers
+    that do not know the platform rely on that.
 
     Returns:
         Tuple of (device_name, register_name, description) or None if unknown.
     """
+    own = platform or "ip30"
+    if platform in EVEREST_PLATFORMS:
+        found = _annotate_everest(addr, platform)
+        if found:
+            return found
+        own = None      # only the shared devices are left
+
     # Sort devices by size (smaller first) to check more specific regions first
     # This ensures IOC2 is checked before HPC3 since IOC2 is within HPC3's range
     sorted_devices = sorted(
         (kv for kv in DEVICES.items()
-         if kv[1].platform is None or kv[1].platform == platform),
+         if kv[1].platform in (None, own)),
         key=lambda x: x[1].size,
     )
 
@@ -630,6 +917,9 @@ def annotate_address(
     # Main memory
     if 0xa8000000 <= addr < 0xb0000000:
         return ("RAM_MAIN", f"+0x{addr - 0xa8000000:x}", "Main RAM")
+
+    if platform not in (None, "ip30"):
+        return None
 
     # =============================================================================
     # IP30 Octane address ranges (Heart/Xbow architecture)
@@ -690,12 +980,13 @@ def list_devices() -> List[str]:
     return list(DEVICES.keys())
 
 
-def get_lui_annotation(imm: int) -> Optional[str]:
+def get_lui_annotation(imm: int, platform: Optional[str] = None) -> Optional[str]:
     """
     Annotate a LUI immediate value if it corresponds to a known device.
 
     Args:
         imm: The 16-bit immediate value from LUI instruction
+        platform: As in annotate_address
 
     Returns:
         Annotation string or None
@@ -723,6 +1014,9 @@ def get_lui_annotation(imm: int) -> Optional[str]:
         return "KSEG1 base"
     elif upper_addr == 0x80000000:
         return "KSEG0 base"
+
+    elif platform not in (None, "ip30"):
+        return None
 
     # IP30 Octane addresses (Heart/Xbow architecture)
     elif upper_addr == 0x0ff00000:

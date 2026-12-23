@@ -5,6 +5,7 @@ MIPS disassembly with hardware annotations using Capstone.
 
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
+import re
 import struct
 import sys
 
@@ -15,7 +16,9 @@ except ImportError:
     CAPSTONE_AVAILABLE = False
 
 from pyirix.prom.config import PROM_BASE, prom_offset_to_addr, addr_to_prom_offset
-from pyirix.prom.hardware_defs import annotate_address, format_annotation, get_lui_annotation
+from pyirix.prom.hardware_defs import (
+    EVEREST_PLATFORMS, annotate_address, format_annotation, get_lui_annotation,
+)
 from pyirix.prom.prom_loader import (
     load_prom, get_prom_metadata, normalize_data, load_prom_code,
 )
@@ -55,6 +58,23 @@ class LuiTracker:
         return (self.value << 16) + self.low
 
 
+_MASK64 = 0xffffffffffffffff
+
+_CONSTANT_STEPS = {
+    "ori": lambda value, imm: value | (imm & 0xffff),
+    "addiu": lambda value, imm: value + imm,
+    "daddiu": lambda value, imm: value + imm,
+    "dsll": lambda value, imm: value << imm,
+    "dsll32": lambda value, imm: value << imm + 32,
+}
+
+
+def _short(addr: int) -> int:
+    """Drop the sign extension of a 32-bit address"""
+    addr &= _MASK64
+    return addr & 0xffffffff if addr >> 31 == 0x1ffffffff else addr
+
+
 class MipsDisassembler:
     """MIPS disassembler with SGI hardware annotations."""
 
@@ -86,6 +106,8 @@ class MipsDisassembler:
         # Platform id (e.g. "ip35") selects the platform-specific hardware
         # annotation map; None keeps the shared/legacy map (unchanged).
         self.platform = platform
+        # Everest: the 64-bit value of each register, where it is known
+        self.values: Dict[str, int] = {}
 
     def disassemble(
         self,
@@ -179,10 +201,58 @@ class MipsDisassembler:
 
         return lines
 
+    def _annotate_everest(self, insn) -> str:
+        """Follow the constants that code builds in registers, in 64 bits.
+
+        IP21 and IP25 build 0x9000000418000408 with lui, ori (or daddiu) and
+        dsll; the tracker used for the other platforms has no bits 32 to 47
+        and does not see the last ori.
+        """
+        mnemonic = insn.mnemonic
+        ops = [op.strip() for op in insn.op_str.split(",")]
+
+        memory = re.fullmatch(r'(-?\w+)?\s*\((\$\w+)\)', ops[-1])
+        annotation = ""
+        if memory:
+            base = self.values.get(memory[2])
+            if base is not None:
+                addr = _short(base + int(memory[1] or "0", 0))
+                name = format_annotation(addr, self.platform)
+                annotation = f"; 0x{addr:08x} {name}".rstrip()
+
+        value = None
+        if mnemonic == "lui":
+            imm = int(ops[1], 0)
+            value = (imm ^ 0x8000) - 0x8000 << 16
+            name = get_lui_annotation(imm, self.platform)
+            annotation = f"; {name}" if name else ""
+        elif len(ops) == 3 and mnemonic in _CONSTANT_STEPS:
+            source = self._value(ops[1])
+            if source is not None:
+                value = _CONSTANT_STEPS[mnemonic](source, int(ops[2], 0))
+                name = format_annotation(_short(value), self.platform)
+                if name:
+                    annotation = f"; = 0x{_short(value):08x} {name}"
+
+        if value is not None:
+            self.values[ops[0]] = value & _MASK64
+        elif mnemonic in ("addu", "daddu") and ops[:2] == ["$at", "$at"]:
+            pass    # the assembler adds an index: name the table's address
+        elif not (memory and mnemonic.startswith("s")
+                  or mnemonic[0] in "bj" or mnemonic.startswith(("mt", "dmt"))):
+            self.values.pop(ops[0], None)
+        return annotation
+
+    def _value(self, register: str) -> Optional[int]:
+        return 0 if register == "$zero" else self.values.get(register)
+
     def _annotate_instruction(self, insn) -> str:
         """Generate annotation for an instruction."""
         mnemonic = insn.mnemonic
         op_str = insn.op_str
+
+        if self.platform in EVEREST_PLATFORMS and mnemonic != "jal":
+            return self._annotate_everest(insn)
 
         # Track LUI for address reconstruction
         if mnemonic == "lui":
@@ -194,7 +264,7 @@ class MipsDisassembler:
                     self.lui_values[reg] = LuiTracker(reg, imm, insn.address)
 
                     # Check if this is a known base address
-                    lui_ann = get_lui_annotation(imm)
+                    lui_ann = get_lui_annotation(imm, self.platform)
                     if lui_ann:
                         return f"; {lui_ann}"
                 except ValueError:
@@ -216,7 +286,6 @@ class MipsDisassembler:
         # Check load/store with register offset for hardware access
         if mnemonic in ('lw', 'sw', 'lh', 'sh', 'lb', 'sb', 'ld', 'sd', 'lwu', 'lhu', 'lbu'):
             # Parse "rt, offset(rs)" format
-            import re
             match = re.match(r'(\$\w+),\s*(-?\w+)?\s*\((\$\w+)\)', op_str)
             if match:
                 rt, offset_str, rs = match.groups()
