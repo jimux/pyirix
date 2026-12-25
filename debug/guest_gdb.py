@@ -1,4 +1,14 @@
-"""guest_gdb — drive gdb-multiarch against the QEMU guest MIPS64 kernel.
+"""guest_gdb — SUPERSEDED COPY; the maintained driver is pyirix_qemu/guest_gdb.py.
+
+This is an older copy that nothing in sgi-irix-re imports.  It has the faults
+since repaired in the maintained copy beside the harness (64-bit kernel
+addresses cut to 32 bits in the symbol lookup, and gdb command files written to
+/workspace, which no machine has, and shared between sessions).  Do not edit
+this copy; use ``pyirix_qemu.guest_gdb`` (sgi-irix-re) instead.
+
+The older description follows.
+
+guest_gdb — drive gdb-multiarch against the QEMU guest MIPS64 kernel.
 
 QEMU's gdbstub is fully wired; launch a session with extra_args="-gdb tcp::PORT"
 and this connects gdb-multiarch to the live kernel, sets (hardware) breakpoints
